@@ -1,8 +1,10 @@
 import { defineConfig, devices } from "@playwright/test";
 
 const baseURL = process.env.PLAYWRIGHT_BASE_URL ?? "http://localhost:3000";
-const issuer = "http://127.0.0.1:3418";
+const appPort = new URL(baseURL).port || "3000";
+const issuer = process.env.AUTH_ISSUER_URL ?? "http://127.0.0.1:3418";
 process.env.AUTH_ISSUER_URL = issuer;
+process.env.AUTH_ROLE_CLAIM ??= "urn:zitadel:iam:org:project:e2e-global:roles";
 
 export default defineConfig({
   testDir: "./tests/e2e",
@@ -21,7 +23,7 @@ export default defineConfig({
       url: `${issuer}/.well-known/openid-configuration`,
     },
     {
-      command: "pnpm dev",
+      command: `pnpm dev --port ${appPort}`,
       url: `${baseURL}/api/health`,
       reuseExistingServer: true,
       timeout: 120_000,

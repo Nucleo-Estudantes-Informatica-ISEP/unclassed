@@ -1,6 +1,8 @@
 import NextAuth, { AuthError, type NextAuthConfig } from "next-auth";
-import { expect, test, vi } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 
+import { resetRefreshStateForTests } from "@/lib/auth-refresh";
+import { env } from "@/lib/env";
 import { logger } from "@/lib/logger";
 
 import "./auth";
@@ -10,6 +12,11 @@ vi.mock("next-auth", () => ({
   default: vi.fn().mockReturnValue({}),
 }));
 vi.mock("@/lib/local-user", () => ({ syncLocalUserFromOidc: vi.fn() }));
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  resetRefreshStateForTests();
+});
 
 class CallbackFailure extends AuthError {
   static type = "CallbackRouteError";
@@ -40,5 +47,81 @@ test("Auth.js error logging keeps the classification and omits provider data", (
     );
   } finally {
     logError.mockRestore();
+  }
+});
+
+test("jwt callback returns null when refresh fails or token already has an error", async () => {
+  const config = vi.mocked(NextAuth).mock.calls[0][0] as NextAuthConfig;
+  const previousEnv = {
+    AUTH_ISSUER_URL: env.AUTH_ISSUER_URL,
+    AUTH_CLIENT_ID: env.AUTH_CLIENT_ID,
+    AUTH_CLIENT_SECRET: env.AUTH_CLIENT_SECRET,
+  };
+  Object.assign(env, {
+    AUTH_ISSUER_URL: "https://auth.example.test",
+    AUTH_CLIENT_ID: "client-id",
+    AUTH_CLIENT_SECRET: "client-secret",
+  });
+  vi.stubGlobal(
+    "fetch",
+    vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json({ error: "invalid_grant" }, { status: 400 })
+      )
+  );
+
+  try {
+    const failed = await config.callbacks?.jwt?.({
+      token: {
+        sub: "user-1",
+        accessTokenExpiresAt: Date.now() - 1_000,
+        refreshToken: "rt-revoked",
+      },
+      user: {} as never,
+    });
+    expect(failed).toBeNull();
+
+    const alreadyErrored = await config.callbacks?.jwt?.({
+      token: {
+        sub: "user-1",
+        error: "RefreshAccessTokenError",
+      },
+      user: {} as never,
+    });
+    expect(alreadyErrored).toBeNull();
+  } finally {
+    Object.assign(env, previousEnv);
+  }
+});
+
+test("signOut event revokes the provider refresh token", async () => {
+  const config = vi.mocked(NextAuth).mock.calls[0][0] as NextAuthConfig;
+  const previousEnv = {
+    AUTH_ISSUER_URL: env.AUTH_ISSUER_URL,
+    AUTH_CLIENT_ID: env.AUTH_CLIENT_ID,
+    AUTH_CLIENT_SECRET: env.AUTH_CLIENT_SECRET,
+  };
+  Object.assign(env, {
+    AUTH_ISSUER_URL: "https://auth.example.test",
+    AUTH_CLIENT_ID: "client-id",
+    AUTH_CLIENT_SECRET: "client-secret",
+  });
+  const fetchMock = vi.fn().mockResolvedValueOnce(new Response(null, { status: 200 }));
+  vi.stubGlobal("fetch", fetchMock);
+
+  try {
+    await config.events?.signOut?.({
+      token: {
+        sub: "user-1",
+        refreshToken: "rt-signout",
+      },
+    });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("https://auth.example.test/oauth/v2/revoke");
+    expect((init.body as URLSearchParams).get("token")).toBe("rt-signout");
+  } finally {
+    Object.assign(env, previousEnv);
   }
 });

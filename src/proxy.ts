@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 
+import { syncSessionCookieInProxy } from "@/lib/session-cookie";
+
 const reopeningSchema = z.iso.datetime({ offset: true });
 let warnedAboutInvalidReopening = false;
 
@@ -11,7 +13,7 @@ const reopeningDate = new Intl.DateTimeFormat("pt-PT", {
   timeZone: "Europe/Lisbon",
 });
 
-export function proxy(request: NextRequest) {
+export async function proxy(request: NextRequest) {
   const { pathname } = request.nextUrl;
   const isPage = pathname !== "/api" && !pathname.startsWith("/api/");
   const configuredReopening =
@@ -64,8 +66,14 @@ export function proxy(request: NextRequest) {
   const requestId = randomUUID();
   const headers = new Headers(request.headers);
   headers.set("x-request-id", requestId);
+  const cookieMutations = await syncSessionCookieInProxy(request, headers);
   const response = NextResponse.next({ request: { headers } });
   response.headers.set("x-request-id", requestId);
+  if (cookieMutations) {
+    for (const cookie of cookieMutations) {
+      response.cookies.set(cookie.name, cookie.value, cookie.options);
+    }
+  }
   return response;
 }
 

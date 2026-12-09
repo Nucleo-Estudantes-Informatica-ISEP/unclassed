@@ -11,6 +11,14 @@ import * as userRepo from "@/application/repositories/userRepository";
 
 const fixtureEmailPrefix = "e2e_";
 const fixtureEmailSuffix = "@example.test";
+const createSessionSchema = z
+  .object({
+    refreshToken: z.string().min(1).optional(),
+    accessTokenExpiresAt: z.number().finite().optional(),
+    idToken: z.string().min(1).optional(),
+    zitadelSub: z.string().min(1).optional(),
+  })
+  .strict();
 const cleanupSchema = z.object({ userId: z.string().regex(/^[a-f0-9]{24}$/i) });
 
 function checkSecret(request: NextRequest): boolean {
@@ -37,6 +45,20 @@ export async function POST(request: NextRequest) {
   const rawRole = request.nextUrl.searchParams.get("role");
   const role = rawRole === "ADMIN" ? "ADMIN" : "USER";
 
+  let sessionOverrides: z.infer<typeof createSessionSchema> = {};
+  if (request.headers.get("content-type")?.includes("application/json")) {
+    const parsedOverrides = createSessionSchema.safeParse(
+      await request.json().catch(() => null)
+    );
+    if (!parsedOverrides.success) {
+      return NextResponse.json(
+        { error: "Invalid fixture session options" },
+        { status: 400 }
+      );
+    }
+    sessionOverrides = parsedOverrides.data;
+  }
+
   const id = randomUUID();
   const user = await userRepo.create({
     data: {
@@ -60,9 +82,20 @@ export async function POST(request: NextRequest) {
       localUserId: user.id,
       role,
       authNeiRoles,
-      zitadelSub: `e2e-${user.id}`,
+      zitadelSub: sessionOverrides.zitadelSub ?? `e2e-${user.id}`,
       accessToken: "e2e-test-token",
-      accessTokenExpiresAt: Date.now() + 365 * 24 * 60 * 60 * 1000,
+      accessTokenExpiresAt:
+        sessionOverrides.accessTokenExpiresAt ??
+        Date.now() + 365 * 24 * 60 * 60 * 1000,
+      ...(sessionOverrides.refreshToken
+        ? { refreshToken: sessionOverrides.refreshToken }
+        : {}),
+      ...(sessionOverrides.idToken
+        ? {
+            idToken: sessionOverrides.idToken,
+            idTokenHint: sessionOverrides.idToken,
+          }
+        : {}),
     },
     secret: env.AUTH_SECRET,
     salt: cookieName,
