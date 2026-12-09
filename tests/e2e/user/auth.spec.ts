@@ -1,9 +1,27 @@
-import { expect, test } from "@playwright/test";
+import { expect, test } from "../test";
 
 test("authenticated user can access the dashboard", async ({ page }) => {
   await page.goto("/dashboard");
   await expect(page).not.toHaveURL(/\/login/);
   await expect(page.getByRole("heading", { name: "Dashboard" })).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "Advanced Matching Dashboard" })
+  ).toHaveCount(0);
+
+  const res = await page.request.get("/api/admin/cron");
+  expect(res.status()).toBe(403);
+  expect(await res.json()).toEqual({
+    error: "Acesso de administrador necessário",
+  });
+});
+
+test("a visitor must sign in to access the swap wizard", async ({
+  page,
+  context,
+}) => {
+  await context.clearCookies();
+  await page.goto("/swap-requests");
+  await expect(page).toHaveURL(/\/login(?:\?|$)/);
 });
 
 for (const [entry, path, name, returnTo] of [

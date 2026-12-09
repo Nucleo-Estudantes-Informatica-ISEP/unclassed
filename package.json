@@ -31,7 +31,7 @@
     "schema:audit": "node prisma/apply-mongodb-indexes.mjs --audit-only",
     "schema:deploy": "pnpm schema:validate && prisma db push --skip-generate && node prisma/apply-mongodb-indexes.mjs",
     "generate": "prisma generate",
-    "seed": "ts-node --compiler-options {\"module\":\"CommonJS\"} --transpile-only prisma/seed.ts",
+    "seed": "ts-node --compiler-options '{\"module\":\"CommonJS\"}' --transpile-only prisma/seed.ts",
     "postinstall": "prisma generate"
   },
   "dependencies": {
