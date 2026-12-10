@@ -5,7 +5,8 @@ const appPort = new URL(baseURL).port || "3000";
 const issuer =
   process.env.PLAYWRIGHT_OIDC_ISSUER_URL ?? "http://127.0.0.1:3418";
 process.env.AUTH_ISSUER_URL = issuer;
-process.env.AUTH_POST_LOGOUT_REDIRECT_URI ||= new URL("/", baseURL).href;
+process.env.AUTH_POST_LOGOUT_REDIRECT_URI =
+  process.env.AUTH_POST_LOGOUT_REDIRECT_URI?.trim() || new URL("/", baseURL).href;
 process.env.AUTH_ROLE_CLAIM ??= "urn:zitadel:iam:org:project:e2e-global:roles";
 
 export default defineConfig({
