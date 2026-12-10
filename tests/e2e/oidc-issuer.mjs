@@ -4,10 +4,14 @@ import { createServer } from "node:http";
 const issuer = new URL(process.env.AUTH_ISSUER_URL);
 const roleClaim =
   process.env.AUTH_ROLE_CLAIM || "urn:zitadel:iam:org:project:e2e-global:roles";
+function formUrlEncode(value) {
+  return new URLSearchParams({ value }).toString().slice("value=".length);
+}
+
 const expectedBasicAuth =
   process.env.AUTH_CLIENT_ID && process.env.AUTH_CLIENT_SECRET
     ? `Basic ${Buffer.from(
-        `${encodeURIComponent(process.env.AUTH_CLIENT_ID)}:${encodeURIComponent(process.env.AUTH_CLIENT_SECRET)}`
+        `${formUrlEncode(process.env.AUTH_CLIENT_ID)}:${formUrlEncode(process.env.AUTH_CLIENT_SECRET)}`
       ).toString("base64")}`
     : null;
 

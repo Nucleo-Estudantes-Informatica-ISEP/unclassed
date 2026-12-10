@@ -472,4 +472,51 @@ describe("syncSessionCookieInProxy", () => {
       options: expect.objectContaining({ secure: true }),
     });
   });
+
+  test("preserves whitespace in AUTH_SECRET verbatim and honors empty first duplicate cookie", async () => {
+    const paddedSecret = `  ${TEST_SECRET}  `;
+    const cookieName = "authjs.session-token";
+    const paddedCookie = await encode({
+      token: makeToken(),
+      secret: paddedSecret,
+      salt: cookieName,
+    });
+    vi.stubEnv("AUTH_SECRET", paddedSecret);
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          Response.json({
+            access_token: "at-2",
+            expires_in: 600,
+            refresh_token: "rt-2",
+          })
+        )
+        .mockResolvedValueOnce(
+          Response.json({ sub: "zitadel-sub-1", email_verified: true })
+        )
+    );
+
+    const request = new NextRequest("http://localhost:3000/dashboard", {
+      headers: { cookie: `${cookieName}=${paddedCookie}` },
+    });
+    const headers = new Headers(request.headers);
+    const mutations = await syncSessionCookieInProxy(request, headers);
+    expect(mutations).toHaveLength(1);
+    const decoded = await decode({
+      token: mutations![0].value,
+      secret: paddedSecret,
+      salt: cookieName,
+    });
+    expect(decoded?.refreshToken).toBe("rt-2");
+
+    // First empty duplicate cookie takes precedence, matching @auth/core cookie.parse.
+    const emptyFirstReq = new NextRequest("http://localhost:3000/dashboard", {
+      headers: { cookie: `${cookieName}=; ${cookieName}=${paddedCookie}` },
+    });
+    expect(
+      await syncSessionCookieInProxy(emptyFirstReq, new Headers(emptyFirstReq.headers))
+    ).toBeNull();
+  });
 });

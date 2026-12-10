@@ -93,7 +93,7 @@ test.describe("AuthNEI session renewal and revocation", () => {
     try {
       const grant = await createIssuerGrant(issuerApi, {
         roles: [],
-        expiresIn: 300,
+        expiresIn: 4,
       });
       userId = await createFixtureSession(context.request, "USER", {
         refreshToken: grant.refreshToken,
@@ -108,28 +108,39 @@ test.describe("AuthNEI session renewal and revocation", () => {
       )?.value;
       expect(initialSessionCookie).toBeTruthy();
 
-      // Ordinary page navigation triggers refresh in proxy, persists cookie, and renders /dashboard.
+      // First renewal: ordinary page navigation triggers refresh in proxy, persists cookie, and renders /dashboard.
       const page = await context.newPage();
       await page.goto("/dashboard");
       await expect(page).not.toHaveURL(/\/login/);
       await expect(page.getByRole("heading", { name: "Dashboard" })).toBeVisible();
 
-      const updatedCookies = await context.cookies();
-      const updatedSessionCookie = updatedCookies.find(
+      const firstRotatedCookie = (await context.cookies()).find(
         (c) => c.name === "authjs.session-token"
       )?.value;
-      expect(updatedSessionCookie).toBeTruthy();
-      expect(updatedSessionCookie).not.toBe(initialSessionCookie);
+      expect(firstRotatedCookie).toBeTruthy();
+      expect(firstRotatedCookie).not.toBe(initialSessionCookie);
 
-      // Subsequent ordinary API and page requests reuse the persisted cookie without another refresh.
+      const afterFirstCycle = await getIssuerGrant(issuerApi, grant.grantId);
+      expect(afterFirstCycle.refreshCalls).toBe(1);
+      expect(afterFirstCycle.reuseAttempts).toBe(0);
+
+      // Second renewal in the same browser context without reseeding: wait past the 2s scaled refresh window.
+      await patchIssuerGrant(issuerApi, grant.grantId, { expiresIn: 300 });
+      await page.waitForTimeout(2_200);
       const prefsRes = await context.request.get("/api/user/preferences");
       expect(prefsRes.status()).toBe(200);
       await page.reload();
       await expect(page).not.toHaveURL(/\/login/);
 
-      const afterFirstCycle = await getIssuerGrant(issuerApi, grant.grantId);
-      expect(afterFirstCycle.refreshCalls).toBe(1);
-      expect(afterFirstCycle.reuseAttempts).toBe(0);
+      const secondRotatedCookie = (await context.cookies()).find(
+        (c) => c.name === "authjs.session-token"
+      )?.value;
+      expect(secondRotatedCookie).toBeTruthy();
+      expect(secondRotatedCookie).not.toBe(firstRotatedCookie);
+
+      const afterSecondCycle = await getIssuerGrant(issuerApi, grant.grantId);
+      expect(afterSecondCycle.refreshCalls).toBe(2);
+      expect(afterSecondCycle.reuseAttempts).toBe(0);
     } finally {
       if (userId) await deleteFixtureUser(context.request, userId);
       await context.close();

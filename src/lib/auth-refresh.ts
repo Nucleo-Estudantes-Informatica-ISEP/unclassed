@@ -57,10 +57,18 @@ type CachedRefresh = {
   cachedUntil: number;
 };
 
+type TrackedRotation = {
+  nextToken: string;
+  nextKey: string;
+  accessTokenExpiresAt?: number;
+  trackedUntil: number;
+};
+
 type RefreshCoordinatorState = {
   inFlight: Map<string, Promise<RefreshOutcome>>;
   recentSuccess: Map<string, CachedRefresh>;
-  replacedFrom: Map<string, string>;
+  rotations: Map<string, TrackedRotation>;
+  replacedFrom: Map<string, { prevKey: string; trackedUntil: number }>;
   revokedTokens: Map<string, number>;
 };
 
@@ -77,6 +85,7 @@ function getCoordinatorState(): RefreshCoordinatorState {
     globalRefreshState.unclassedAuthRefreshState = {
       inFlight: new Map(),
       recentSuccess: new Map(),
+      rotations: new Map(),
       replacedFrom: new Map(),
       revokedTokens: new Map(),
     };
@@ -266,16 +275,55 @@ function applyRefreshedCredentials(
   };
 }
 
+function pruneRotationTracking(state: RefreshCoordinatorState, now: number) {
+  for (const [key, entry] of state.rotations) {
+    if (entry.trackedUntil <= now) {
+      state.rotations.delete(key);
+    }
+  }
+  while (state.rotations.size > MAX_REVOKED_TOKENS) {
+    const oldestKey = state.rotations.keys().next().value;
+    if (!oldestKey) break;
+    state.rotations.delete(oldestKey);
+  }
+
+  for (const [key, entry] of state.replacedFrom) {
+    if (entry.trackedUntil <= now) {
+      state.replacedFrom.delete(key);
+    }
+  }
+  while (state.replacedFrom.size > MAX_REVOKED_TOKENS) {
+    const oldestKey = state.replacedFrom.keys().next().value;
+    if (!oldestKey) break;
+    state.replacedFrom.delete(oldestKey);
+  }
+}
+
+function recordRotation(
+  state: RefreshCoordinatorState,
+  prevKey: string,
+  nextToken: string,
+  accessTokenExpiresAt: number | undefined,
+  now = Date.now()
+) {
+  const nextKey = hashRefreshToken(nextToken);
+  if (nextKey === prevKey) return;
+  const ttlMs = resolveRevokedTtlMs(accessTokenExpiresAt, now);
+  const trackedUntil = now + ttlMs;
+  state.rotations.set(prevKey, {
+    nextToken,
+    nextKey,
+    accessTokenExpiresAt,
+    trackedUntil,
+  });
+  state.replacedFrom.set(nextKey, { prevKey, trackedUntil });
+  pruneRotationTracking(state, now);
+}
+
 function pruneRecentCache(state: RefreshCoordinatorState, now: number) {
   for (const [key, entry] of state.recentSuccess) {
     if (entry.cachedUntil <= now) {
       state.recentSuccess.delete(key);
-    }
-  }
-
-  for (const [nextKey, prevKey] of state.replacedFrom) {
-    if (!state.recentSuccess.has(prevKey)) {
-      state.replacedFrom.delete(nextKey);
     }
   }
 
@@ -474,9 +522,16 @@ export async function refreshProviderToken(
   if (!pending) {
     pending = executeProviderRefresh(token, refreshToken, resolved).then(
       (outcome) => {
+        const completedAt = Date.now();
         if (outcome.ok) {
-          const completedAt = Date.now();
           const nextKey = hashRefreshToken(outcome.credentials.refreshToken);
+          recordRotation(
+            state,
+            tokenKey,
+            outcome.credentials.refreshToken,
+            outcome.credentials.accessTokenExpiresAt,
+            completedAt
+          );
           if (
             isKeyRevoked(state, tokenKey, completedAt) ||
             isKeyRevoked(state, nextKey, completedAt)
@@ -496,12 +551,18 @@ export async function refreshProviderToken(
               credentials: outcome.credentials,
               cachedUntil: completedAt + graceMs,
             });
-            if (nextKey !== tokenKey) {
-              state.replacedFrom.set(nextKey, tokenKey);
-            }
             pruneRecentCache(state, completedAt);
           }
         } else {
+          if (outcome.rotatedRefreshToken) {
+            recordRotation(
+              state,
+              tokenKey,
+              outcome.rotatedRefreshToken,
+              undefined,
+              completedAt
+            );
+          }
           state.recentSuccess.delete(tokenKey);
         }
         return outcome;
@@ -549,7 +610,7 @@ export function evictRefreshTokenCache(
       markKeyRevoked(state, key, now, options.ttlMs);
     }
     state.recentSuccess.delete(key);
-    const previous = state.replacedFrom.get(key);
+    const previous: string | undefined = state.replacedFrom.get(key)?.prevKey;
     state.replacedFrom.delete(key);
     key = previous;
   }
@@ -605,31 +666,47 @@ export async function revokeProviderRefreshToken(
 
   const state = getCoordinatorState();
   const now = Date.now();
+  pruneRotationTracking(state, now);
   const tokenKey = hashRefreshToken(refreshToken);
   const cachedEntry = state.recentSuccess.get(tokenKey);
-  const cachedSuccessor = cachedEntry?.credentials.refreshToken;
-  const baseRevokeTtlMs = resolveRevokedTtlMs(
-    Math.max(
-      config?.accessTokenExpiresAt ?? 0,
-      cachedEntry?.credentials.accessTokenExpiresAt ?? 0
-    ),
-    now
+
+  // Walk rotation tracking forward independently of the 15s grace cache so a
+  // delayed sign-out or a post-rotation userinfo failure still finds and
+  // revokes the active successor token.
+  let latestToken = refreshToken;
+  let maxExpiresAt = Math.max(
+    config?.accessTokenExpiresAt ?? 0,
+    cachedEntry?.credentials.accessTokenExpiresAt ?? 0
   );
+  const forwardTokens: string[] = [];
+  let cursorKey = tokenKey;
+  const visitedForward = new Set<string>([cursorKey]);
+  while (true) {
+    const tracked = state.rotations.get(cursorKey);
+    if (!tracked || visitedForward.has(tracked.nextKey)) break;
+    visitedForward.add(tracked.nextKey);
+    state.rotations.delete(cursorKey);
+    forwardTokens.push(tracked.nextToken);
+    latestToken = tracked.nextToken;
+    if (tracked.accessTokenExpiresAt) {
+      maxExpiresAt = Math.max(maxExpiresAt, tracked.accessTokenExpiresAt);
+    }
+    cursorKey = tracked.nextKey;
+  }
+
+  const baseRevokeTtlMs = resolveRevokedTtlMs(maxExpiresAt, now);
   evictRefreshTokenCache(refreshToken, {
     markRevoked: true,
     ttlMs: baseRevokeTtlMs,
   });
-
-  // Coordinate with any in-flight or recently completed rotation for the same
-  // token so sign-out cannot be overtaken and always revokes the active successor,
-  // even if userinfo failed after the token endpoint already rotated the token.
-  let tokenToRevoke = cachedSuccessor ?? refreshToken;
-  if (cachedSuccessor) {
-    evictRefreshTokenCache(cachedSuccessor, {
+  for (const successor of forwardTokens) {
+    evictRefreshTokenCache(successor, {
       markRevoked: true,
       ttlMs: baseRevokeTtlMs,
     });
   }
+
+  let tokenToRevoke = latestToken;
   const pending = state.inFlight.get(tokenKey);
   if (pending) {
     const outcome = await pending.catch(() => null);
@@ -638,12 +715,14 @@ export async function revokeProviderRefreshToken(
         outcome.credentials.accessTokenExpiresAt,
         Date.now()
       );
+      state.rotations.delete(tokenKey);
       evictRefreshTokenCache(outcome.credentials.refreshToken, {
         markRevoked: true,
         ttlMs: successorTtlMs,
       });
       tokenToRevoke = outcome.credentials.refreshToken;
     } else if (outcome && !outcome.ok && outcome.rotatedRefreshToken) {
+      state.rotations.delete(tokenKey);
       evictRefreshTokenCache(outcome.rotatedRefreshToken, {
         markRevoked: true,
         ttlMs: baseRevokeTtlMs,
@@ -663,6 +742,7 @@ export function resetRefreshStateForTests() {
   const state = getCoordinatorState();
   state.inFlight.clear();
   state.recentSuccess.clear();
+  state.rotations.clear();
   state.replacedFrom.clear();
   state.revokedTokens.clear();
 }

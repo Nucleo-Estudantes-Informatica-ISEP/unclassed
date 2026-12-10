@@ -1,7 +1,10 @@
 import NextAuth, { AuthError, type NextAuthConfig } from "next-auth";
 import { afterEach, expect, test, vi } from "vitest";
 
-import { resetRefreshStateForTests } from "@/lib/auth-refresh";
+import {
+  resetRefreshStateForTests,
+  revokeProviderRefreshToken,
+} from "@/lib/auth-refresh";
 import { env } from "@/lib/env";
 import { logger } from "@/lib/logger";
 
@@ -90,6 +93,25 @@ test("jwt callback returns null when refresh fails or token already has an error
       user: {} as never,
     });
     expect(alreadyErrored).toBeNull();
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce(new Response(null, { status: 200 }))
+    );
+    await revokeProviderRefreshToken("rt-fresh-revoked", {
+      issuer: "https://auth.example.test",
+      clientId: "client-id",
+      clientSecret: "client-secret",
+    });
+    const locallyRevoked = await config.callbacks?.jwt?.({
+      token: {
+        sub: "user-1",
+        accessTokenExpiresAt: Date.now() + 600_000,
+        refreshToken: "rt-fresh-revoked",
+      },
+      user: {} as never,
+    });
+    expect(locallyRevoked).toBeNull();
   } finally {
     Object.assign(env, previousEnv);
   }

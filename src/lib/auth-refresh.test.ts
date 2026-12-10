@@ -582,6 +582,83 @@ describe("revokeProviderRefreshToken", () => {
     expect(isRefreshTokenRevoked("rt-long-lived")).toBe(false);
   });
 
+  test("revokes the active successor on sign-out after the 15s grace cache expires or after a post-rotation userinfo failure", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-09T12:00:00Z"));
+
+    const revokedTokens: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.endsWith("/oauth/v2/token")) {
+          return Response.json({
+            access_token: "at-2",
+            expires_in: 600,
+            refresh_token: "rt-2",
+          });
+        }
+        if (url.endsWith("/oidc/v1/userinfo")) {
+          return Response.json({ sub: "zitadel-sub-1", email_verified: true });
+        }
+        if (url.endsWith("/oauth/v2/revoke")) {
+          revokedTokens.push(
+            (init?.body as URLSearchParams).get("token") ?? ""
+          );
+          return new Response(null, { status: 200 });
+        }
+        return new Response(null, { status: 404 });
+      })
+    );
+
+    const refreshed = await refreshProviderToken(makeToken(), BASE_CONFIG);
+    expect(refreshed.refreshToken).toBe("rt-2");
+
+    // Advance well past the 15s grace window so recentSuccess is expired.
+    vi.advanceTimersByTime(REFRESH_GRACE_MS + 60_000);
+    await revokeProviderRefreshToken("rt-1", BASE_CONFIG);
+
+    expect(isRefreshTokenRevoked("rt-1")).toBe(true);
+    expect(isRefreshTokenRevoked("rt-2")).toBe(true);
+    expect(revokedTokens).toEqual(["rt-2", "rt-1"]);
+
+    // Also verify a settled refresh whose userinfo failed after rotation still tracks rt-4 for later sign-out.
+    resetRefreshStateForTests();
+    revokedTokens.length = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.endsWith("/oauth/v2/token")) {
+          return Response.json({
+            access_token: "at-4",
+            expires_in: 600,
+            refresh_token: "rt-4",
+          });
+        }
+        if (url.endsWith("/oidc/v1/userinfo")) {
+          return new Response(null, { status: 500 });
+        }
+        if (url.endsWith("/oauth/v2/revoke")) {
+          revokedTokens.push(
+            (init?.body as URLSearchParams).get("token") ?? ""
+          );
+          return new Response(null, { status: 200 });
+        }
+        return new Response(null, { status: 404 });
+      })
+    );
+
+    const failed = await refreshProviderToken(
+      makeToken({ refreshToken: "rt-3" }),
+      BASE_CONFIG
+    );
+    expect(failed.error).toBe("RefreshAccessTokenError");
+
+    await revokeProviderRefreshToken("rt-3", BASE_CONFIG);
+    expect(isRefreshTokenRevoked("rt-3")).toBe(true);
+    expect(isRefreshTokenRevoked("rt-4")).toBe(true);
+    expect(revokedTokens).toEqual(["rt-4", "rt-3"]);
+  });
+
   test("reports non-OK HTTP responses from revocation endpoint via onError without throwing", async () => {
     const onError = vi.fn();
     vi.stubGlobal(

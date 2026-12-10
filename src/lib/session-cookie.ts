@@ -66,10 +66,22 @@ function matchesSessionCookie(name: string, baseName: string) {
   return /^\d+$/.test(suffix);
 }
 
+function resolveAuthSecret() {
+  // Preserve leading/trailing whitespace verbatim so the proxy derives the
+  // exact same encryption key as Auth.js while still treating empty/blank
+  // AUTH_SECRET values as unset.
+  const primary = process.env.AUTH_SECRET;
+  if (primary && primary.trim().length > 0) return primary;
+  const fallback = process.env.NEXTAUTH_SECRET;
+  if (fallback && fallback.trim().length > 0) return fallback;
+  return undefined;
+}
+
 function readSessionCookie(request: NextRequest, baseName: string) {
   // Match @auth/core cookie.parse + SessionStore by reading the raw Cookie
-  // header in order and keeping the first value per cookie name.
+  // header in order and keeping the first occurrence per cookie name (even if empty).
   const byName = new Map<string, string>();
+  const seenNames = new Set<string>();
   const rawHeader = request.headers.get("cookie");
 
   if (rawHeader) {
@@ -79,7 +91,10 @@ function readSessionCookie(request: NextRequest, baseName: string) {
       const eqIndex = trimmed.indexOf("=");
       if (eqIndex <= 0) continue;
       const name = trimmed.slice(0, eqIndex).trim();
-      if (!matchesSessionCookie(name, baseName) || byName.has(name)) continue;
+      if (!matchesSessionCookie(name, baseName) || seenNames.has(name)) {
+        continue;
+      }
+      seenNames.add(name);
       let value = trimmed.slice(eqIndex + 1).trim();
       if (value.startsWith('"') && value.endsWith('"') && value.length >= 2) {
         value = value.slice(1, -1);
@@ -95,11 +110,11 @@ function readSessionCookie(request: NextRequest, baseName: string) {
     }
   } else {
     for (const cookie of request.cookies.getAll()) {
-      if (
-        matchesSessionCookie(cookie.name, baseName) &&
-        cookie.value.length > 0 &&
-        !byName.has(cookie.name)
-      ) {
+      if (!matchesSessionCookie(cookie.name, baseName) || seenNames.has(cookie.name)) {
+        continue;
+      }
+      seenNames.add(cookie.name);
+      if (cookie.value.length > 0) {
         byName.set(cookie.name, cookie.value);
       }
     }
@@ -181,8 +196,7 @@ export async function syncSessionCookieInProxy(
     return null;
   }
 
-  const secret =
-    process.env.AUTH_SECRET?.trim() || process.env.NEXTAUTH_SECRET?.trim();
+  const secret = resolveAuthSecret();
   if (!secret) {
     return null;
   }
