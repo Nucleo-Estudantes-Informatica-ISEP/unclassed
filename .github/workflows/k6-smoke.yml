@@ -22,8 +22,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: k6-smoke-${{ github.ref }}
-  cancel-in-progress: true
+  # Serialize all staging smoke runs against the shared K6_SESSIONS_JSON pool
+  # without cancelling in-flight write/cleanup lifecycles.
+  group: k6-smoke-staging
+  cancel-in-progress: false
 
 jobs:
   smoke:
@@ -68,3 +70,4 @@ jobs:
           # Validated against the staging origin above.
           K6_ALLOW_REMOTE: "1"
           K6_SESSIONS_JSON: ${{ secrets.K6_SESSIONS_JSON }}
+          K6_SUBJECT_CODE: ${{ vars.K6_SUBJECT_CODE }}
