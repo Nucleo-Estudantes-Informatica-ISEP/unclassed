@@ -1,8 +1,14 @@
 import assert from "node:assert/strict";
 import { NextRequest, NextResponse } from "next/server";
-import { expect, test, vi } from "vitest";
+import { encode } from "next-auth/jwt";
+import { afterEach, expect, test, vi } from "vitest";
 
 import { authorizeRequest } from "@/lib/apiAccess";
+import {
+  REFRESH_GRACE_MS,
+  refreshProviderToken,
+  resetRefreshStateForTests,
+} from "@/lib/auth-refresh";
 import { getLogContext } from "@/lib/logger";
 import { handlers } from "@/auth";
 
@@ -10,6 +16,14 @@ import { GET, POST } from "./route";
 
 vi.mock("@/auth", () => ({ handlers: { GET: vi.fn(), POST: vi.fn() } }));
 vi.mock("@/lib/apiAccess", () => ({ authorizeRequest: vi.fn() }));
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+  vi.clearAllMocks();
+  resetRefreshStateForTests();
+});
 
 test.each([
   ["GET", GET],
@@ -49,3 +63,63 @@ test.each([GET, POST])(
     assert.equal(getLogContext().requestId, undefined);
   }
 );
+
+test("GET /api/auth/session rejects a superseded predecessor without clearing the browser cookie", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2026-12-09T12:00:00Z"));
+  const secret = "route-test-auth-secret-at-least-32-chars";
+  const cookieName = "authjs.session-token";
+  vi.stubEnv("AUTH_SECRET", secret);
+  vi.stubEnv("AUTH_URL", "");
+  vi.stubEnv("NEXTAUTH_URL", "");
+  vi.stubGlobal(
+    "fetch",
+    vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json({
+          access_token: "at-2",
+          expires_in: 600,
+          refresh_token: "rt-2",
+        })
+      )
+      .mockResolvedValueOnce(
+        Response.json({ sub: "zitadel-sub-1", email_verified: true })
+      )
+  );
+
+  const staleToken = {
+    sub: "user-1",
+    zitadelSub: "zitadel-sub-1",
+    accessToken: "at-1",
+    accessTokenExpiresAt: Date.now() - 1_000,
+    refreshToken: "rt-1",
+  };
+  await refreshProviderToken(staleToken, {
+    issuer: "https://auth.example.test",
+    clientId: "client-id",
+    clientSecret: "client-secret",
+  });
+
+  // Advance past the 15s grace cache so rt-1 is a known superseded predecessor.
+  vi.advanceTimersByTime(REFRESH_GRACE_MS + 1_000);
+
+  const staleCookie = await encode({
+    token: staleToken,
+    secret,
+    salt: cookieName,
+  });
+  const response = await GET(
+    new NextRequest("http://localhost:3000/api/auth/session", {
+      headers: { cookie: `${cookieName}=${staleCookie}` },
+    })
+  );
+
+  expect(response.status).toBe(200);
+  expect(await response.json()).toBeNull();
+  expect(response.headers.get("set-cookie")).toBeNull();
+  expect(response.headers.get("cache-control")).toBe(
+    "private, no-cache, no-store"
+  );
+  expect(handlers.GET).not.toHaveBeenCalled();
+});

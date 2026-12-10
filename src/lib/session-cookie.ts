@@ -189,6 +189,41 @@ function rewriteRequestCookieHeader(
   }
 }
 
+export async function isSupersededSessionRequest(
+  request: NextRequest
+): Promise<boolean> {
+  const secret = resolveAuthSecret();
+  if (!secret) {
+    return false;
+  }
+
+  const secure = resolveUseSecureCookies(request);
+  const baseName = secure
+    ? "__Secure-authjs.session-token"
+    : "authjs.session-token";
+  const existing = readSessionCookie(request, baseName);
+  if (!existing) {
+    return false;
+  }
+
+  let token: JWT | null = null;
+  try {
+    token = await decode({
+      token: existing.value,
+      secret,
+      salt: baseName,
+    });
+  } catch {
+    return false;
+  }
+
+  if (!token || token.error) {
+    return false;
+  }
+
+  return isSupersededRefreshToken(token.refreshToken);
+}
+
 export async function syncSessionCookieInProxy(
   request: NextRequest,
   requestHeaders: Headers
@@ -249,7 +284,10 @@ export async function syncSessionCookieInProxy(
     rewriteRequestCookieHeader(requestHeaders, baseName, []);
     // A delayed request carrying an already-rotated predecessor fails closed
     // without emitting Max-Age=0, so it cannot wipe the browser's newer cookie.
-    if (superseded) {
+    if (
+      superseded ||
+      (!alreadyInvalid && isSupersededRefreshToken(token.refreshToken))
+    ) {
       return null;
     }
     return existing.names.map((name) => ({

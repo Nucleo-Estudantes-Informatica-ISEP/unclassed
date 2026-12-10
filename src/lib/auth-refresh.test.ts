@@ -749,6 +749,14 @@ describe("revokeProviderRefreshToken", () => {
     expect(refreshed.error).toBeUndefined();
     expect(refreshed.role).toBe("ADMIN");
     expect(fetchMock).toHaveBeenCalledTimes(2);
+    const [tokenUrl, tokenInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(tokenUrl).toBe("https://auth.example.test/oauth/v2/token");
+    expect(
+      (tokenInit.headers as Record<string, string>).authorization
+    ).toBe(`Basic ${Buffer.from("client-id:client-secret").toString("base64")}`);
+    expect((fetchMock.mock.calls[1] as [string])[0]).toBe(
+      "https://auth.example.test/oidc/v1/userinfo"
+    );
 
     // After the 15s grace cache expires, submitting rt-1 must fail locally without hitting ZITADEL.
     vi.advanceTimersByTime(REFRESH_GRACE_MS + 1_000);
