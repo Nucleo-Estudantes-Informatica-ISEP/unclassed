@@ -61,6 +61,7 @@ type TrackedRotation = {
   nextToken: string;
   nextKey: string;
   accessTokenExpiresAt?: number;
+  succeeded: boolean;
   trackedUntil: number;
 };
 
@@ -249,7 +250,7 @@ export function isSupersededRefreshToken(
   pruneRecentCache(state, now);
   const key = hashRefreshToken(refreshToken);
   return (
-    state.rotations.has(key) &&
+    state.rotations.get(key)?.succeeded === true &&
     !isKeyRevoked(state, key, now) &&
     !state.recentSuccess.has(key)
   );
@@ -328,6 +329,7 @@ function recordRotation(
   prevKey: string,
   nextToken: string,
   accessTokenExpiresAt: number | undefined,
+  succeeded: boolean,
   now = Date.now()
 ) {
   const nextKey = hashRefreshToken(nextToken);
@@ -338,6 +340,7 @@ function recordRotation(
     nextToken,
     nextKey,
     accessTokenExpiresAt,
+    succeeded,
     trackedUntil,
   });
   state.replacedFrom.set(nextKey, { prevKey, trackedUntil });
@@ -561,6 +564,7 @@ export async function refreshProviderToken(
             tokenKey,
             outcome.credentials.refreshToken,
             outcome.credentials.accessTokenExpiresAt,
+            true,
             completedAt
           );
           if (
@@ -591,6 +595,7 @@ export async function refreshProviderToken(
               tokenKey,
               outcome.rotatedRefreshToken,
               undefined,
+              false,
               completedAt
             );
           }

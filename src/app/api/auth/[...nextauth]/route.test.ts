@@ -123,3 +123,81 @@ test("GET /api/auth/session rejects a superseded predecessor without clearing th
   );
   expect(handlers.GET).not.toHaveBeenCalled();
 });
+
+test("POST /api/auth/session preserves CSRF checks and strips session cookie deletion for superseded predecessors", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2026-12-09T12:00:00Z"));
+  const secret = "route-test-auth-secret-at-least-32-chars";
+  const cookieName = "authjs.session-token";
+  vi.stubEnv("AUTH_SECRET", secret);
+  vi.stubEnv("AUTH_URL", "");
+  vi.stubEnv("NEXTAUTH_URL", "");
+  vi.stubGlobal(
+    "fetch",
+    vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json({
+          access_token: "at-2",
+          expires_in: 600,
+          refresh_token: "rt-2",
+        })
+      )
+      .mockResolvedValueOnce(
+        Response.json({ sub: "zitadel-sub-1", email_verified: true })
+      )
+  );
+
+  const staleToken = {
+    sub: "user-1",
+    zitadelSub: "zitadel-sub-1",
+    accessToken: "at-1",
+    accessTokenExpiresAt: Date.now() - 1_000,
+    refreshToken: "rt-1",
+  };
+  await refreshProviderToken(staleToken, {
+    issuer: "https://auth.example.test",
+    clientId: "client-id",
+    clientSecret: "client-secret",
+  });
+  vi.advanceTimersByTime(REFRESH_GRACE_MS + 1_000);
+
+  const staleCookie = await encode({
+    token: staleToken,
+    secret,
+    salt: cookieName,
+  });
+
+  // Valid CSRF POST returns 200 null without wiping the browser's newer session cookie.
+  const authResponse = NextResponse.json(null, { status: 200 });
+  authResponse.cookies.set(cookieName, "", { maxAge: 0, path: "/" });
+  authResponse.cookies.set("authjs.csrf-token", "kept-csrf", { path: "/" });
+  vi.mocked(handlers.POST).mockResolvedValueOnce(authResponse);
+
+  const okRes = await POST(
+    new NextRequest("http://localhost:3000/api/auth/session", {
+      method: "POST",
+      headers: { cookie: `${cookieName}=${staleCookie}` },
+    })
+  );
+  expect(okRes.status).toBe(200);
+  expect(await okRes.json()).toBeNull();
+  expect(okRes.headers.getSetCookie().join("; ")).not.toContain(cookieName);
+  expect(okRes.headers.getSetCookie().join("; ")).toContain(
+    "authjs.csrf-token=kept-csrf"
+  );
+
+  // Rejected CSRF POST preserves Auth.js's non-OK response verbatim.
+  const csrfRejected = NextResponse.json(
+    { error: "MissingCSRF" },
+    { status: 400 }
+  );
+  vi.mocked(handlers.POST).mockResolvedValueOnce(csrfRejected);
+  const badRes = await POST(
+    new NextRequest("http://localhost:3000/api/auth/session", {
+      method: "POST",
+      headers: { cookie: `${cookieName}=${staleCookie}` },
+    })
+  );
+  expect(badRes.status).toBe(400);
+});

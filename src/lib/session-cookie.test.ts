@@ -566,4 +566,43 @@ describe("syncSessionCookieInProxy", () => {
       vi.useRealTimers();
     }
   });
+
+  test("clears browser cookie with Max-Age=0 when provider rotates token but userinfo returns 401", async () => {
+    const cookieName = "authjs.session-token";
+    const expiredCookie = await encodeSessionCookie(makeToken(), cookieName);
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          Response.json({
+            access_token: "at-2",
+            expires_in: 600,
+            refresh_token: "rt-2",
+          })
+        )
+        .mockResolvedValueOnce(new Response(null, { status: 401 }))
+    );
+
+    const req = new NextRequest("http://localhost:3000/dashboard", {
+      headers: { cookie: `theme=dark; ${cookieName}=${expiredCookie}` },
+    });
+    const headers = new Headers(req.headers);
+    const mutations = await syncSessionCookieInProxy(req, headers);
+
+    expect(headers.get("cookie")).toBe("theme=dark");
+    expect(mutations).toEqual([
+      {
+        name: cookieName,
+        value: "",
+        options: {
+          httpOnly: true,
+          sameSite: "lax",
+          path: "/",
+          secure: false,
+          maxAge: 0,
+        },
+      },
+    ]);
+  });
 });

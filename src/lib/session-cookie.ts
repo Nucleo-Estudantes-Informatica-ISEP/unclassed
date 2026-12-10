@@ -189,6 +189,37 @@ function rewriteRequestCookieHeader(
   }
 }
 
+export function stripSessionSetCookies(response: Response): Response {
+  const setCookies = response.headers.getSetCookie();
+  if (setCookies.length === 0) {
+    return response;
+  }
+
+  const kept = setCookies.filter((header) => {
+    const eqIndex = header.indexOf("=");
+    const name = (eqIndex === -1 ? header : header.slice(0, eqIndex)).trim();
+    return (
+      !matchesSessionCookie(name, "__Secure-authjs.session-token") &&
+      !matchesSessionCookie(name, "authjs.session-token")
+    );
+  });
+
+  if (kept.length === setCookies.length) {
+    return response;
+  }
+
+  const headers = new Headers(response.headers);
+  headers.delete("set-cookie");
+  for (const cookie of kept) {
+    headers.append("set-cookie", cookie);
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
 export async function isSupersededSessionRequest(
   request: NextRequest
 ): Promise<boolean> {
