@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 
 import { defineHandler } from "@/lib/defineHandler";
 import {
+  hasSessionCookieDeletion,
   isSupersededSessionRequest,
   stripSessionSetCookies,
 } from "@/lib/session-cookie";
@@ -11,13 +12,11 @@ import { handlers } from "@/auth";
 export const GET = defineHandler({
   auth: false,
   handler: async ({ request }) => {
+    const isSessionEndpoint = request.nextUrl.pathname === "/api/auth/session";
     // Reject delayed /api/auth/session requests carrying an already-rotated
     // predecessor without emitting Set-Cookie: Max-Age=0, so they cannot erase
     // the newer rotated cookie already stored by the browser.
-    if (
-      request.nextUrl.pathname === "/api/auth/session" &&
-      (await isSupersededSessionRequest(request))
-    ) {
+    if (isSessionEndpoint && (await isSupersededSessionRequest(request))) {
       return NextResponse.json(null, {
         headers: {
           "Cache-Control": "private, no-cache, no-store",
@@ -26,20 +25,34 @@ export const GET = defineHandler({
         },
       });
     }
-    return handlers.GET(request);
+    const response = await handlers.GET(request);
+    if (
+      isSessionEndpoint &&
+      response.ok &&
+      hasSessionCookieDeletion(response) &&
+      (await isSupersededSessionRequest(request))
+    ) {
+      return stripSessionSetCookies(response);
+    }
+    return response;
   },
 });
 export const POST = defineHandler({
   auth: false,
   handler: async ({ request }) => {
-    const supersededSessionUpdate =
-      request.nextUrl.pathname === "/api/auth/session" &&
-      (await isSupersededSessionRequest(request));
+    const isSessionEndpoint = request.nextUrl.pathname === "/api/auth/session";
+    const supersededBefore =
+      isSessionEndpoint && (await isSupersededSessionRequest(request));
     const response = await handlers.POST(request);
-    // Preserve Auth.js CSRF validation on POST /api/auth/session, but strip
-    // session-cookie Max-Age=0 deletions on accepted stale-predecessor updates
-    // so they cannot erase the newer rotated cookie already stored by the browser.
-    if (supersededSessionUpdate && response.ok) {
+    // Preserve Auth.js CSRF validation on POST /api/auth/session, and strip
+    // session-cookie Max-Age=0 deletions if the predecessor was already
+    // superseded before or while Auth.js processed the request.
+    if (
+      isSessionEndpoint &&
+      response.ok &&
+      hasSessionCookieDeletion(response) &&
+      (supersededBefore || (await isSupersededSessionRequest(request)))
+    ) {
       return stripSessionSetCookies(response);
     }
     return response;

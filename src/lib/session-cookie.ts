@@ -189,20 +189,29 @@ function rewriteRequestCookieHeader(
   }
 }
 
+function isSessionSetCookieHeader(header: string) {
+  const eqIndex = header.indexOf("=");
+  const name = (eqIndex === -1 ? header : header.slice(0, eqIndex)).trim();
+  return (
+    matchesSessionCookie(name, "__Secure-authjs.session-token") ||
+    matchesSessionCookie(name, "authjs.session-token")
+  );
+}
+
+export function hasSessionCookieDeletion(response: Response): boolean {
+  return response.headers.getSetCookie().some((header) => {
+    if (!isSessionSetCookieHeader(header)) return false;
+    return /(?:^|;\s*)max-age=0(?:;|$)/i.test(header);
+  });
+}
+
 export function stripSessionSetCookies(response: Response): Response {
   const setCookies = response.headers.getSetCookie();
   if (setCookies.length === 0) {
     return response;
   }
 
-  const kept = setCookies.filter((header) => {
-    const eqIndex = header.indexOf("=");
-    const name = (eqIndex === -1 ? header : header.slice(0, eqIndex)).trim();
-    return (
-      !matchesSessionCookie(name, "__Secure-authjs.session-token") &&
-      !matchesSessionCookie(name, "authjs.session-token")
-    );
-  });
+  const kept = setCookies.filter((header) => !isSessionSetCookieHeader(header));
 
   if (kept.length === setCookies.length) {
     return response;

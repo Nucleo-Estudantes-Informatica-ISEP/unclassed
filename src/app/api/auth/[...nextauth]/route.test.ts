@@ -201,3 +201,106 @@ test("POST /api/auth/session preserves CSRF checks and strips session cookie del
   );
   expect(badRes.status).toBe(400);
 });
+
+test("GET and POST /api/auth/session strip session deletion if the grace window expires during Auth.js handling", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2026-12-09T12:00:00Z"));
+  const secret = "route-test-auth-secret-at-least-32-chars";
+  const cookieName = "authjs.session-token";
+  vi.stubEnv("AUTH_SECRET", secret);
+  vi.stubEnv("AUTH_URL", "");
+  vi.stubEnv("NEXTAUTH_URL", "");
+  vi.stubGlobal(
+    "fetch",
+    vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json({
+          access_token: "at-2",
+          expires_in: 600,
+          refresh_token: "rt-2",
+        })
+      )
+      .mockResolvedValueOnce(
+        Response.json({ sub: "zitadel-sub-1", email_verified: true })
+      )
+  );
+
+  const staleToken = {
+    sub: "user-1",
+    zitadelSub: "zitadel-sub-1",
+    accessToken: "at-1",
+    accessTokenExpiresAt: Date.now() - 1_000,
+    refreshToken: "rt-1",
+  };
+  await refreshProviderToken(staleToken, {
+    issuer: "https://auth.example.test",
+    clientId: "client-id",
+    clientSecret: "client-secret",
+  });
+
+  // Still inside the 15s grace window when the request enters the route handler.
+  vi.advanceTimersByTime(REFRESH_GRACE_MS - 10);
+  const staleCookie = await encode({
+    token: staleToken,
+    secret,
+    salt: cookieName,
+  });
+
+  vi.mocked(handlers.POST).mockImplementationOnce(async () => {
+    vi.advanceTimersByTime(50);
+    const res = NextResponse.json(null, { status: 200 });
+    res.cookies.set(cookieName, "", { maxAge: 0, path: "/" });
+    res.cookies.set("authjs.csrf-token", "kept-csrf", { path: "/" });
+    return res;
+  });
+  const postRes = await POST(
+    new NextRequest("http://localhost:3000/api/auth/session", {
+      method: "POST",
+      headers: { cookie: `${cookieName}=${staleCookie}` },
+    })
+  );
+  expect(postRes.status).toBe(200);
+  expect(postRes.headers.getSetCookie().join("; ")).not.toContain(cookieName);
+  expect(postRes.headers.getSetCookie().join("; ")).toContain(
+    "authjs.csrf-token=kept-csrf"
+  );
+
+  // Repeat for GET crossing the grace boundary during handlers.GET.
+  resetRefreshStateForTests();
+  vi.setSystemTime(new Date("2026-12-09T12:00:00Z"));
+  vi.stubGlobal(
+    "fetch",
+    vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json({
+          access_token: "at-3",
+          expires_in: 600,
+          refresh_token: "rt-3",
+        })
+      )
+      .mockResolvedValueOnce(
+        Response.json({ sub: "zitadel-sub-1", email_verified: true })
+      )
+  );
+  await refreshProviderToken(staleToken, {
+    issuer: "https://auth.example.test",
+    clientId: "client-id",
+    clientSecret: "client-secret",
+  });
+  vi.advanceTimersByTime(REFRESH_GRACE_MS - 10);
+  vi.mocked(handlers.GET).mockImplementationOnce(async () => {
+    vi.advanceTimersByTime(50);
+    const res = NextResponse.json(null, { status: 200 });
+    res.cookies.set(cookieName, "", { maxAge: 0, path: "/" });
+    return res;
+  });
+  const getRes = await GET(
+    new NextRequest("http://localhost:3000/api/auth/session", {
+      headers: { cookie: `${cookieName}=${staleCookie}` },
+    })
+  );
+  expect(getRes.status).toBe(200);
+  expect(getRes.headers.getSetCookie().join("; ")).not.toContain(cookieName);
+});
