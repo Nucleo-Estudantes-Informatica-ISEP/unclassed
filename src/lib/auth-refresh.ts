@@ -9,8 +9,11 @@ import {
 
 export const REFRESH_SKEW_MS = 30_000;
 export const REFRESH_GRACE_MS = 15_000;
+export const REFRESH_TIMEOUT_MS = 5_000;
 
 const MAX_CACHED_REFRESHES = 500;
+const MAX_REVOKED_TOKENS = 2_000;
+const REVOKED_TOKEN_TTL_MS = 15 * 60_000;
 const REVOKE_TIMEOUT_MS = 3_000;
 
 export type RefreshProviderConfig = {
@@ -19,6 +22,7 @@ export type RefreshProviderConfig = {
   clientSecret?: string;
   roleClaim?: string;
   debug?: boolean;
+  timeoutMs?: number;
   onError?: (error: unknown) => void;
 };
 
@@ -34,6 +38,7 @@ type ZitadelRefreshResponse = {
 type RefreshedCredentials = {
   accessToken: string;
   accessTokenExpiresAt: number;
+  accessTokenRefreshAt: number;
   refreshToken: string;
   idToken?: string;
   authNeiRoles: AuthNeiRole[];
@@ -54,12 +59,13 @@ type RefreshCoordinatorState = {
   inFlight: Map<string, Promise<RefreshOutcome>>;
   recentSuccess: Map<string, CachedRefresh>;
   replacedFrom: Map<string, string>;
+  revokedTokens: Map<string, number>;
 };
 
 // Next.js can load proxy, App Router renders, and Auth.js routes in separate
 // bundles within the same Node.js process. Sharing coordinator state on
-// globalThis keeps single-flight deduplication and the rotation grace window
-// consistent across all of them.
+// globalThis keeps single-flight deduplication, sign-out coordination, and the
+// rotation grace window consistent across all of them.
 const globalRefreshState = globalThis as typeof globalThis & {
   unclassedAuthRefreshState?: RefreshCoordinatorState;
 };
@@ -70,6 +76,7 @@ function getCoordinatorState(): RefreshCoordinatorState {
       inFlight: new Map(),
       recentSuccess: new Map(),
       replacedFrom: new Map(),
+      revokedTokens: new Map(),
     };
   }
   return globalRefreshState.unclassedAuthRefreshState;
@@ -92,6 +99,7 @@ function resolveConfig(config?: RefreshProviderConfig) {
   const clientSecret = config?.clientSecret ?? process.env.AUTH_CLIENT_SECRET;
   const roleClaim = config?.roleClaim ?? process.env.AUTH_ROLE_CLAIM;
   const debug = config?.debug ?? process.env.AUTH_DEBUG === "true";
+  const timeoutMs = config?.timeoutMs ?? REFRESH_TIMEOUT_MS;
 
   return {
     issuer: issuer || undefined,
@@ -99,6 +107,7 @@ function resolveConfig(config?: RefreshProviderConfig) {
     clientSecret: clientSecret || undefined,
     roleClaim: roleClaim || undefined,
     debug,
+    timeoutMs,
     onError: config?.onError,
   };
 }
@@ -108,6 +117,15 @@ function buildBasicAuthHeader(clientId: string, clientSecret: string) {
     `${formUrlEncode(clientId)}:${formUrlEncode(clientSecret)}`
   ).toString("base64");
   return `Basic ${encoded}`;
+}
+
+export function computeAccessTokenRefreshAt(
+  issuedAt: number,
+  expiresAt: number
+) {
+  const lifetimeMs = Math.max(0, expiresAt - issuedAt);
+  const skewMs = Math.min(REFRESH_SKEW_MS, Math.floor(lifetimeMs / 2));
+  return expiresAt - skewMs;
 }
 
 export function parseEmailVerifiedClaim(claims: Record<string, unknown>) {
@@ -131,11 +149,57 @@ export function invalidateProviderSession(token: JWT): JWT {
     ...token,
     accessToken: undefined,
     accessTokenExpiresAt: undefined,
+    accessTokenRefreshAt: undefined,
     refreshToken: undefined,
     authNeiRoles: [],
     role: "USER",
     error: "RefreshAccessTokenError",
   };
+}
+
+function pruneRevokedTokens(state: RefreshCoordinatorState, now: number) {
+  for (const [key, expiresAt] of state.revokedTokens) {
+    if (expiresAt <= now) {
+      state.revokedTokens.delete(key);
+    }
+  }
+  while (state.revokedTokens.size > MAX_REVOKED_TOKENS) {
+    const oldestKey = state.revokedTokens.keys().next().value;
+    if (!oldestKey) break;
+    state.revokedTokens.delete(oldestKey);
+  }
+}
+
+function isKeyRevoked(
+  state: RefreshCoordinatorState,
+  key: string,
+  now = Date.now()
+) {
+  const expiresAt = state.revokedTokens.get(key);
+  if (expiresAt === undefined) return false;
+  if (expiresAt <= now) {
+    state.revokedTokens.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function markKeyRevoked(
+  state: RefreshCoordinatorState,
+  key: string,
+  now = Date.now()
+) {
+  state.revokedTokens.set(key, now + REVOKED_TOKEN_TTL_MS);
+  pruneRevokedTokens(state, now);
+}
+
+export function isRefreshTokenRevoked(
+  refreshToken?: string | null,
+  now = Date.now()
+): boolean {
+  if (!refreshToken) return false;
+  const state = getCoordinatorState();
+  return isKeyRevoked(state, hashRefreshToken(refreshToken), now);
 }
 
 export function needsProviderTokenRefresh(
@@ -147,11 +211,20 @@ export function needsProviderTokenRefresh(
   }
 
   const accessTokenExpiresAt = token.accessTokenExpiresAt;
-  return (
+  if (
     typeof accessTokenExpiresAt !== "number" ||
-    !Number.isFinite(accessTokenExpiresAt) ||
-    now >= accessTokenExpiresAt - REFRESH_SKEW_MS
-  );
+    !Number.isFinite(accessTokenExpiresAt)
+  ) {
+    return true;
+  }
+
+  const refreshAt =
+    typeof token.accessTokenRefreshAt === "number" &&
+    Number.isFinite(token.accessTokenRefreshAt)
+      ? Math.min(token.accessTokenRefreshAt, accessTokenExpiresAt)
+      : accessTokenExpiresAt - REFRESH_SKEW_MS;
+
+  return now >= refreshAt;
 }
 
 function applyRefreshedCredentials(
@@ -163,6 +236,7 @@ function applyRefreshedCredentials(
     ...token,
     accessToken: credentials.accessToken,
     accessTokenExpiresAt: credentials.accessTokenExpiresAt,
+    accessTokenRefreshAt: credentials.accessTokenRefreshAt,
     refreshToken: credentials.refreshToken,
     idToken: refreshedIdToken,
     idTokenHint: credentials.idToken ?? token.idTokenHint,
@@ -192,12 +266,17 @@ function pruneRecentCache(state: RefreshCoordinatorState, now: number) {
   }
 }
 
-async function fetchUserInfo(issuer: string, accessToken: string) {
+async function fetchUserInfo(
+  issuer: string,
+  accessToken: string,
+  timeoutMs: number
+) {
   const response = await fetch(`${issuer}/oidc/v1/userinfo`, {
     headers: {
       accept: "application/json",
       authorization: `Bearer ${accessToken}`,
     },
+    signal: AbortSignal.timeout(timeoutMs),
   });
 
   if (!response.ok) {
@@ -217,8 +296,15 @@ async function executeProviderRefresh(
   refreshToken: string,
   resolved: ReturnType<typeof resolveConfig>
 ): Promise<RefreshOutcome> {
-  const { issuer, clientId, clientSecret, roleClaim, debug, onError } =
-    resolved;
+  const {
+    issuer,
+    clientId,
+    clientSecret,
+    roleClaim,
+    debug,
+    timeoutMs,
+    onError,
+  } = resolved;
 
   if (!issuer || !clientId || !clientSecret) {
     return { ok: false };
@@ -236,6 +322,7 @@ async function executeProviderRefresh(
         grant_type: "refresh_token",
         refresh_token: refreshToken,
       }),
+      signal: AbortSignal.timeout(timeoutMs),
     });
 
     const refreshed = (await response
@@ -260,16 +347,22 @@ async function executeProviderRefresh(
     // the Auth.js JWT's cached authorization forward. This makes role changes
     // and email-verification revocations effective no later than the provider
     // access-token lifetime.
-    const userInfo = await fetchUserInfo(issuer, refreshed.access_token);
+    const userInfo = await fetchUserInfo(
+      issuer,
+      refreshed.access_token,
+      timeoutMs
+    );
     const userInfoSub =
       typeof userInfo.sub === "string" && userInfo.sub.length > 0
         ? userInfo.sub
         : undefined;
-    if (userInfoSub && token.zitadelSub && userInfoSub !== token.zitadelSub) {
-      throw new Error("ZITADEL userinfo subject mismatch during token refresh");
+    if (token.zitadelSub && userInfoSub !== token.zitadelSub) {
+      throw new Error(
+        "ZITADEL userinfo subject missing or mismatched during token refresh"
+      );
     }
-    if (parseEmailVerifiedClaim(userInfo) === false) {
-      throw new Error("ZITADEL user email is no longer verified");
+    if (parseEmailVerifiedClaim(userInfo) !== true) {
+      throw new Error("ZITADEL user email is not verified");
     }
 
     const authNeiRoles = getAuthNeiRoles(userInfo, roleClaim);
@@ -283,11 +376,19 @@ async function executeProviderRefresh(
         ? refreshed.id_token
         : undefined;
 
+    const issuedAt = Date.now();
+    const accessTokenExpiresAt = issuedAt + refreshed.expires_in * 1000;
+    const accessTokenRefreshAt = computeAccessTokenRefreshAt(
+      issuedAt,
+      accessTokenExpiresAt
+    );
+
     return {
       ok: true,
       credentials: {
         accessToken: refreshed.access_token,
-        accessTokenExpiresAt: Date.now() + refreshed.expires_in * 1000,
+        accessTokenExpiresAt,
+        accessTokenRefreshAt,
         refreshToken: rotatedRefreshToken,
         idToken: rotatedIdToken,
         authNeiRoles,
@@ -326,11 +427,16 @@ export async function refreshProviderToken(
   const now = Date.now();
   pruneRecentCache(state, now);
 
+  if (isKeyRevoked(state, tokenKey, now)) {
+    return invalidateProviderSession(token);
+  }
+
   const cached = state.recentSuccess.get(tokenKey);
   if (
     cached &&
     cached.cachedUntil > now &&
-    cached.credentials.accessTokenExpiresAt - REFRESH_SKEW_MS > now &&
+    cached.credentials.accessTokenRefreshAt > now &&
+    !isKeyRevoked(state, hashRefreshToken(cached.credentials.refreshToken), now) &&
     (!cached.credentials.zitadelSub ||
       !token.zitadelSub ||
       cached.credentials.zitadelSub === token.zitadelSub)
@@ -344,10 +450,17 @@ export async function refreshProviderToken(
       (outcome) => {
         if (outcome.ok) {
           const completedAt = Date.now();
+          const nextKey = hashRefreshToken(outcome.credentials.refreshToken);
+          if (
+            isKeyRevoked(state, tokenKey, completedAt) ||
+            isKeyRevoked(state, nextKey, completedAt)
+          ) {
+            state.recentSuccess.delete(tokenKey);
+            return outcome;
+          }
+
           const remainingUsableMs =
-            outcome.credentials.accessTokenExpiresAt -
-            REFRESH_SKEW_MS -
-            completedAt;
+            outcome.credentials.accessTokenRefreshAt - completedAt;
           const graceMs = Math.min(
             REFRESH_GRACE_MS,
             Math.max(0, remainingUsableMs)
@@ -357,7 +470,6 @@ export async function refreshProviderToken(
               credentials: outcome.credentials,
               cachedUntil: completedAt + graceMs,
             });
-            const nextKey = hashRefreshToken(outcome.credentials.refreshToken);
             if (nextKey !== tokenKey) {
               state.replacedFrom.set(nextKey, tokenKey);
             }
@@ -379,21 +491,37 @@ export async function refreshProviderToken(
   }
 
   const outcome = await pending;
-  if (!outcome.ok) {
+  const settledAt = Date.now();
+  if (
+    !outcome.ok ||
+    isKeyRevoked(state, tokenKey, settledAt) ||
+    isKeyRevoked(
+      state,
+      hashRefreshToken(outcome.credentials.refreshToken),
+      settledAt
+    )
+  ) {
     return invalidateProviderSession(token);
   }
 
   return applyRefreshedCredentials(token, outcome.credentials);
 }
 
-export function evictRefreshTokenCache(refreshToken?: string | null) {
+export function evictRefreshTokenCache(
+  refreshToken?: string | null,
+  options?: { markRevoked?: boolean }
+) {
   if (!refreshToken) return;
   const state = getCoordinatorState();
+  const now = Date.now();
   let key: string | undefined = hashRefreshToken(refreshToken);
   const visited = new Set<string>();
 
   while (key && !visited.has(key)) {
     visited.add(key);
+    if (options?.markRevoked) {
+      markKeyRevoked(state, key, now);
+    }
     state.recentSuccess.delete(key);
     const previous = state.replacedFrom.get(key);
     state.replacedFrom.delete(key);
@@ -401,24 +529,16 @@ export function evictRefreshTokenCache(refreshToken?: string | null) {
   }
 }
 
-export async function revokeProviderRefreshToken(
-  refreshToken?: string | null,
-  config?: RefreshProviderConfig
+async function sendRevocationRequest(
+  refreshToken: string,
+  resolved: ReturnType<typeof resolveConfig>
 ) {
-  evictRefreshTokenCache(refreshToken);
-
-  const resolved = resolveConfig(config);
-  if (
-    !refreshToken ||
-    !resolved.issuer ||
-    !resolved.clientId ||
-    !resolved.clientSecret
-  ) {
+  if (!resolved.issuer || !resolved.clientId || !resolved.clientSecret) {
     return;
   }
 
   try {
-    await fetch(`${resolved.issuer}/oauth/v2/revoke`, {
+    const response = await fetch(`${resolved.issuer}/oauth/v2/revoke`, {
       method: "POST",
       headers: {
         accept: "application/json",
@@ -434,6 +554,12 @@ export async function revokeProviderRefreshToken(
       }),
       signal: AbortSignal.timeout(REVOKE_TIMEOUT_MS),
     });
+
+    if (!response.ok) {
+      throw new Error(
+        `ZITADEL token revocation failed with status ${response.status}`
+      );
+    }
   } catch (error) {
     if (resolved.onError) {
       resolved.onError(error);
@@ -443,9 +569,47 @@ export async function revokeProviderRefreshToken(
   }
 }
 
+export async function revokeProviderRefreshToken(
+  refreshToken?: string | null,
+  config?: RefreshProviderConfig
+) {
+  if (!refreshToken) {
+    return;
+  }
+
+  const state = getCoordinatorState();
+  const tokenKey = hashRefreshToken(refreshToken);
+  const cachedSuccessor = state.recentSuccess.get(tokenKey)?.credentials.refreshToken;
+  evictRefreshTokenCache(refreshToken, { markRevoked: true });
+
+  // Coordinate with any in-flight or recently completed rotation for the same
+  // token so sign-out cannot be overtaken and always revokes the active successor.
+  let tokenToRevoke = cachedSuccessor ?? refreshToken;
+  if (cachedSuccessor) {
+    evictRefreshTokenCache(cachedSuccessor, { markRevoked: true });
+  }
+  const pending = state.inFlight.get(tokenKey);
+  if (pending) {
+    const outcome = await pending.catch(() => null);
+    if (outcome?.ok) {
+      evictRefreshTokenCache(outcome.credentials.refreshToken, {
+        markRevoked: true,
+      });
+      tokenToRevoke = outcome.credentials.refreshToken;
+    }
+  }
+
+  const resolved = resolveConfig(config);
+  await sendRevocationRequest(tokenToRevoke, resolved);
+  if (tokenToRevoke !== refreshToken) {
+    await sendRevocationRequest(refreshToken, resolved);
+  }
+}
+
 export function resetRefreshStateForTests() {
   const state = getCoordinatorState();
   state.inFlight.clear();
   state.recentSuccess.clear();
   state.replacedFrom.clear();
+  state.revokedTokens.clear();
 }

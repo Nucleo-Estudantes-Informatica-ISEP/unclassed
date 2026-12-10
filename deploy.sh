@@ -112,6 +112,8 @@ events {
 
 http {
     upstream app_backend {
+        # Keep concurrent token refreshes for a client on one app process.
+        ip_hash;
 EOF
     
     for i in $(seq 1 $count); do

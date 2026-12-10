@@ -2,7 +2,10 @@ import { NextRequest } from "next/server";
 import { decode, encode, type JWT } from "next-auth/jwt";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
-import { resetRefreshStateForTests } from "@/lib/auth-refresh";
+import {
+  resetRefreshStateForTests,
+  revokeProviderRefreshToken,
+} from "@/lib/auth-refresh";
 
 import { syncSessionCookieInProxy } from "./session-cookie";
 
@@ -204,7 +207,49 @@ describe("syncSessionCookieInProxy", () => {
     const chunk0 = initialToken.slice(0, 3_936);
     const chunk1 = initialToken.slice(3_936);
 
+    // Growth: unchunked cookie grows past 3936 bytes into chunked cookies and clears baseName.
+    const smallToken = await encodeSessionCookie(makeToken(), cookieName);
+    expect(smallToken.length).toBeLessThanOrEqual(3_936);
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          Response.json({
+            access_token: "at-grow",
+            expires_in: 600,
+            refresh_token: "rt-grow",
+            id_token: largeIdToken,
+          })
+        )
+        .mockResolvedValueOnce(
+          Response.json({ sub: "zitadel-sub-1", email_verified: true })
+        )
+    );
+    const growRequest = new NextRequest("http://localhost:3000/dashboard", {
+      headers: { cookie: `${cookieName}=${smallToken}` },
+    });
+    const growHeaders = new Headers(growRequest.headers);
+    const growMutations = await syncSessionCookieInProxy(
+      growRequest,
+      growHeaders
+    );
+    expect(growMutations?.[0]).toMatchObject({
+      name: cookieName,
+      value: "",
+      options: expect.objectContaining({ maxAge: 0 }),
+    });
+    const writtenChunks = (growMutations ?? []).slice(1);
+    expect(writtenChunks.length).toBeGreaterThanOrEqual(2);
+    expect(writtenChunks.map((m) => m.name)).toEqual(
+      writtenChunks.map((_, index) => `${cookieName}.${index}`)
+    );
+    expect(growHeaders.get("cookie")).not.toContain(`${cookieName}=`);
+    expect(growHeaders.get("cookie")).toContain(`${cookieName}.0=`);
+    expect(growHeaders.get("cookie")).toContain(`${cookieName}.1=`);
+
     // Refresh shrinks the token back into a single unchunked cookie and deletes stale chunks.
+    resetRefreshStateForTests();
     vi.stubGlobal(
       "fetch",
       vi
@@ -277,5 +322,154 @@ describe("syncSessionCookieInProxy", () => {
     const headers = new Headers(request.headers);
 
     expect(await syncSessionCookieInProxy(request, headers)).toBeNull();
+  });
+
+  test("rejects a fresh cookie whose refresh token was revoked during sign-out", async () => {
+    const cookieName = "authjs.session-token";
+    const raw = await encodeSessionCookie(
+      makeToken({
+        accessTokenExpiresAt: Date.now() + 5 * 60_000,
+        refreshToken: "rt-signed-out",
+      }),
+      cookieName
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce(new Response(null, { status: 200 }))
+    );
+    await revokeProviderRefreshToken("rt-signed-out");
+
+    const request = new NextRequest("http://localhost:3000/api/matches", {
+      headers: { cookie: `theme=dark; ${cookieName}=${raw}` },
+    });
+    const headers = new Headers(request.headers);
+
+    const mutations = await syncSessionCookieInProxy(request, headers);
+    expect(mutations).toEqual([
+      {
+        name: cookieName,
+        value: "",
+        options: {
+          httpOnly: true,
+          sameSite: "lax",
+          path: "/",
+          secure: false,
+          maxAge: 0,
+        },
+      },
+    ]);
+    expect(headers.get("cookie")).toBe("theme=dark");
+  });
+
+  test("honors x-forwarded-proto only when AUTH_TRUST_HOST is true", async () => {
+    const secureName = "__Secure-authjs.session-token";
+    const plainName = "authjs.session-token";
+    const secureCookie = await encodeSessionCookie(makeToken(), secureName);
+    const plainCookie = await encodeSessionCookie(makeToken(), plainName);
+
+    // Trusted proxy forwarding HTTPS selects __Secure- cookie.
+    vi.stubEnv("AUTH_TRUST_HOST", "true");
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          Response.json({
+            access_token: "at-2",
+            expires_in: 600,
+            refresh_token: "rt-2",
+          })
+        )
+        .mockResolvedValueOnce(
+          Response.json({ sub: "zitadel-sub-1", email_verified: true })
+        )
+    );
+    const trustedReq = new NextRequest("http://internal-app:3000/dashboard", {
+      headers: {
+        "x-forwarded-proto": "https",
+        cookie: `${secureName}=${secureCookie}`,
+      },
+    });
+    const trustedHeaders = new Headers(trustedReq.headers);
+    const trustedMutations = await syncSessionCookieInProxy(
+      trustedReq,
+      trustedHeaders
+    );
+    expect(trustedMutations?.[0]).toMatchObject({
+      name: secureName,
+      options: expect.objectContaining({ secure: true }),
+    });
+
+    // Untrusted x-forwarded-proto: https over HTTP is ignored and uses non-secure cookie.
+    resetRefreshStateForTests();
+    vi.stubEnv("AUTH_TRUST_HOST", "false");
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          Response.json({
+            access_token: "at-3",
+            expires_in: 600,
+            refresh_token: "rt-3",
+          })
+        )
+        .mockResolvedValueOnce(
+          Response.json({ sub: "zitadel-sub-1", email_verified: true })
+        )
+    );
+    const untrustedReq = new NextRequest("http://localhost:3000/dashboard", {
+      headers: {
+        "x-forwarded-proto": "https",
+        cookie: `${plainName}=${plainCookie}`,
+      },
+    });
+    const untrustedHeaders = new Headers(untrustedReq.headers);
+    const untrustedMutations = await syncSessionCookieInProxy(
+      untrustedReq,
+      untrustedHeaders
+    );
+    expect(untrustedMutations?.[0]).toMatchObject({
+      name: plainName,
+      options: expect.objectContaining({ secure: false }),
+    });
+  });
+
+  test("falls back to NEXTAUTH_URL/NEXTAUTH_SECRET when AUTH_* is empty and deduplicates duplicate cookie names", async () => {
+    const secureName = "__Secure-authjs.session-token";
+    const secureCookie = await encodeSessionCookie(makeToken(), secureName);
+    vi.stubEnv("AUTH_URL", "");
+    vi.stubEnv("NEXTAUTH_URL", "https://unclassed.example.test");
+    vi.stubEnv("AUTH_SECRET", "");
+    vi.stubEnv("NEXTAUTH_SECRET", TEST_SECRET);
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          Response.json({
+            access_token: "at-2",
+            expires_in: 600,
+            refresh_token: "rt-2",
+          })
+        )
+        .mockResolvedValueOnce(
+          Response.json({ sub: "zitadel-sub-1", email_verified: true })
+        )
+    );
+
+    const request = new NextRequest("http://localhost:3000/dashboard", {
+      headers: {
+        cookie: `${secureName}=${secureCookie}; ${secureName}=stale-duplicate`,
+      },
+    });
+    const headers = new Headers(request.headers);
+    const mutations = await syncSessionCookieInProxy(request, headers);
+
+    expect(mutations).toHaveLength(1);
+    expect(mutations?.[0]).toMatchObject({
+      name: secureName,
+      options: expect.objectContaining({ secure: true }),
+    });
   });
 });

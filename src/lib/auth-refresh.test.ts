@@ -2,7 +2,9 @@ import type { JWT } from "next-auth/jwt";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import {
+  computeAccessTokenRefreshAt,
   evictRefreshTokenCache,
+  isRefreshTokenRevoked,
   needsProviderTokenRefresh,
   REFRESH_GRACE_MS,
   REFRESH_SKEW_MS,
@@ -117,6 +119,9 @@ describe("refreshProviderToken", () => {
     const [tokenUrl, tokenInit] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(tokenUrl).toBe("https://auth.example.test/oauth/v2/token");
     expect(tokenInit.method).toBe("POST");
+    expect(
+      (tokenInit.headers as Record<string, string>).authorization
+    ).toBe(`Basic ${Buffer.from("client-id:client-secret").toString("base64")}`);
     expect((tokenInit.body as URLSearchParams).get("grant_type")).toBe(
       "refresh_token"
     );
@@ -296,6 +301,20 @@ describe("refreshProviderToken", () => {
             ),
       ],
       [
+        "email_verified omitted",
+        () =>
+          vi
+            .fn()
+            .mockResolvedValueOnce(
+              Response.json({
+                access_token: "at-2",
+                expires_in: 300,
+                refresh_token: "rt-2",
+              })
+            )
+            .mockResolvedValueOnce(Response.json({ sub: "zitadel-sub-1" })),
+      ],
+      [
         "subject mismatch",
         () =>
           vi
@@ -310,6 +329,20 @@ describe("refreshProviderToken", () => {
             .mockResolvedValueOnce(
               Response.json({ sub: "different-sub", email_verified: true })
             ),
+      ],
+      [
+        "subject omitted",
+        () =>
+          vi
+            .fn()
+            .mockResolvedValueOnce(
+              Response.json({
+                access_token: "at-2",
+                expires_in: 300,
+                refresh_token: "rt-2",
+              })
+            )
+            .mockResolvedValueOnce(Response.json({ email_verified: true })),
       ],
     ];
 
@@ -330,6 +363,60 @@ describe("refreshProviderToken", () => {
       expect(result.role, label).toBe("USER");
       expect(onError, label).toHaveBeenCalledOnce();
     }
+  });
+
+  test("scales proactive skew for short-lived tokens so downstream auth() does not rotate twice", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-09T12:00:00Z"));
+
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          Response.json({
+            access_token: "at-short",
+            expires_in: 20,
+            refresh_token: "rt-short",
+          })
+        )
+        .mockResolvedValueOnce(
+          Response.json({ sub: "zitadel-sub-1", email_verified: true })
+        )
+    );
+
+    const refreshed = await refreshProviderToken(makeToken(), BASE_CONFIG);
+    expect(refreshed.error).toBeUndefined();
+    expect(refreshed.accessTokenRefreshAt).toBe(
+      computeAccessTokenRefreshAt(Date.now(), Date.now() + 20_000)
+    );
+    expect(needsProviderTokenRefresh(refreshed, Date.now())).toBe(false);
+    expect(needsProviderTokenRefresh(refreshed, Date.now() + 9_999)).toBe(false);
+    expect(needsProviderTokenRefresh(refreshed, Date.now() + 10_000)).toBe(true);
+  });
+
+  test("fails closed when the provider token or userinfo request times out", async () => {
+    const onError = vi.fn();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        (_url: string, init?: RequestInit) =>
+          new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => {
+              reject(init.signal?.reason ?? new Error("aborted"));
+            });
+          })
+      )
+    );
+
+    const result = await refreshProviderToken(makeToken(), {
+      ...BASE_CONFIG,
+      timeoutMs: 25,
+      onError,
+    });
+
+    expect(result.error).toBe("RefreshAccessTokenError");
+    expect(onError).toHaveBeenCalledOnce();
   });
 
   test("invalidates session immediately when refresh token is missing", async () => {
@@ -378,15 +465,73 @@ describe("revokeProviderRefreshToken", () => {
     ];
     expect(revokeUrl).toBe("https://auth.example.test/oauth/v2/revoke");
     expect(revokeInit.method).toBe("POST");
+    expect(
+      (revokeInit.headers as Record<string, string>).authorization
+    ).toBe(`Basic ${Buffer.from("client-id:client-secret").toString("base64")}`);
     expect((revokeInit.body as URLSearchParams).get("token")).toBe("rt-2");
     expect((revokeInit.body as URLSearchParams).get("token_type_hint")).toBe(
       "refresh_token"
     );
 
-    // Replaying rt-1 after sign-out must NOT hit the grace cache; it must hit the provider and fail.
+    // Replaying rt-1 after sign-out must NOT hit the grace cache; it is marked revoked locally.
+    expect(isRefreshTokenRevoked("rt-1")).toBe(true);
+    expect(isRefreshTokenRevoked("rt-2")).toBe(true);
     const replay = await refreshProviderToken(makeToken(), BASE_CONFIG);
     expect(replay.error).toBe("RefreshAccessTokenError");
-    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  test("coordinates sign-out with an in-flight refresh and revokes the rotated successor", async () => {
+    let releaseTokenResponse!: () => void;
+    const tokenGate = new Promise<void>((resolve) => {
+      releaseTokenResponse = resolve;
+    });
+
+    const revokedTokens: string[] = [];
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/oauth/v2/token")) {
+        await tokenGate;
+        return Response.json({
+          access_token: "at-2",
+          expires_in: 300,
+          refresh_token: "rt-2",
+        });
+      }
+      if (url.endsWith("/oidc/v1/userinfo")) {
+        return Response.json({ sub: "zitadel-sub-1", email_verified: true });
+      }
+      if (url.endsWith("/oauth/v2/revoke")) {
+        revokedTokens.push(
+          (init?.body as URLSearchParams).get("token") ?? ""
+        );
+        return new Response(null, { status: 200 });
+      }
+      return new Response(null, { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const refreshPromise = refreshProviderToken(makeToken(), BASE_CONFIG);
+    const signOutPromise = revokeProviderRefreshToken("rt-1", BASE_CONFIG);
+    releaseTokenResponse();
+
+    const [refreshed] = await Promise.all([refreshPromise, signOutPromise]);
+    expect(refreshed.error).toBe("RefreshAccessTokenError");
+    expect(isRefreshTokenRevoked("rt-1")).toBe(true);
+    expect(isRefreshTokenRevoked("rt-2")).toBe(true);
+    expect(revokedTokens).toEqual(["rt-2", "rt-1"]);
+  });
+
+  test("reports non-OK HTTP responses from revocation endpoint via onError without throwing", async () => {
+    const onError = vi.fn();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce(new Response(null, { status: 503 }))
+    );
+
+    await expect(
+      revokeProviderRefreshToken("rt-1", { ...BASE_CONFIG, onError })
+    ).resolves.toBeUndefined();
+    expect(onError).toHaveBeenCalledOnce();
   });
 
   test("swallows revocation network errors after evicting local cache", async () => {

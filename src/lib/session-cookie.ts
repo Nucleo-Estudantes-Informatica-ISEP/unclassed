@@ -2,6 +2,7 @@ import type { NextRequest } from "next/server";
 import { decode, encode, type JWT } from "next-auth/jwt";
 
 import {
+  isRefreshTokenRevoked,
   needsProviderTokenRefresh,
   refreshProviderToken,
 } from "@/lib/auth-refresh";
@@ -34,7 +35,8 @@ function isAuthLifecyclePath(pathname: string) {
 }
 
 function resolveUseSecureCookies(request: NextRequest) {
-  const envUrl = process.env.AUTH_URL ?? process.env.NEXTAUTH_URL;
+  const envUrl =
+    process.env.AUTH_URL?.trim() || process.env.NEXTAUTH_URL?.trim();
   if (envUrl) {
     try {
       return new URL(envUrl).protocol === "https:";
@@ -43,13 +45,16 @@ function resolveUseSecureCookies(request: NextRequest) {
     }
   }
 
-  const forwardedProto = request.headers
-    .get("x-forwarded-proto")
-    ?.split(",")[0]
-    ?.trim()
-    .toLowerCase();
-  if (forwardedProto === "https" || forwardedProto === "https:") return true;
-  if (forwardedProto === "http" || forwardedProto === "http:") return false;
+  if (process.env.AUTH_TRUST_HOST === "true") {
+    const forwardedProto = request.headers
+      .get("x-forwarded-proto")
+      ?.split(",")
+      .at(-1)
+      ?.trim()
+      .toLowerCase();
+    if (forwardedProto === "https" || forwardedProto === "https:") return true;
+    if (forwardedProto === "http" || forwardedProto === "http:") return false;
+  }
 
   return request.nextUrl.protocol === "https:";
 }
@@ -62,28 +67,59 @@ function matchesSessionCookie(name: string, baseName: string) {
 }
 
 function readSessionCookie(request: NextRequest, baseName: string) {
-  const matched = request.cookies
-    .getAll()
-    .filter(
-      (cookie) =>
-        matchesSessionCookie(cookie.name, baseName) && cookie.value.length > 0
-    );
+  // Match @auth/core cookie.parse + SessionStore by reading the raw Cookie
+  // header in order and keeping the first value per cookie name.
+  const byName = new Map<string, string>();
+  const rawHeader = request.headers.get("cookie");
 
-  if (matched.length === 0) {
+  if (rawHeader) {
+    for (const part of rawHeader.split(";")) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      const eqIndex = trimmed.indexOf("=");
+      if (eqIndex <= 0) continue;
+      const name = trimmed.slice(0, eqIndex).trim();
+      if (!matchesSessionCookie(name, baseName) || byName.has(name)) continue;
+      let value = trimmed.slice(eqIndex + 1).trim();
+      if (value.startsWith('"') && value.endsWith('"') && value.length >= 2) {
+        value = value.slice(1, -1);
+      }
+      try {
+        value = decodeURIComponent(value);
+      } catch {
+        // Keep raw value if not percent-encoded, matching @auth/core cookie.parse.
+      }
+      if (value.length > 0) {
+        byName.set(name, value);
+      }
+    }
+  } else {
+    for (const cookie of request.cookies.getAll()) {
+      if (
+        matchesSessionCookie(cookie.name, baseName) &&
+        cookie.value.length > 0 &&
+        !byName.has(cookie.name)
+      ) {
+        byName.set(cookie.name, cookie.value);
+      }
+    }
+  }
+
+  if (byName.size === 0) {
     return null;
   }
 
-  const sorted = [...matched].sort((a, b) => {
+  const sortedNames = [...byName.keys()].sort((a, b) => {
     const aIndex =
-      a.name === baseName ? -1 : Number.parseInt(a.name.slice(baseName.length + 1), 10);
+      a === baseName ? -1 : Number.parseInt(a.slice(baseName.length + 1), 10);
     const bIndex =
-      b.name === baseName ? -1 : Number.parseInt(b.name.slice(baseName.length + 1), 10);
+      b === baseName ? -1 : Number.parseInt(b.slice(baseName.length + 1), 10);
     return aIndex - bIndex;
   });
 
   return {
-    names: sorted.map((cookie) => cookie.name),
-    value: sorted.map((cookie) => cookie.value).join(""),
+    names: sortedNames,
+    value: sortedNames.map((name) => byName.get(name)!).join(""),
   };
 }
 
@@ -145,7 +181,8 @@ export async function syncSessionCookieInProxy(
     return null;
   }
 
-  const secret = process.env.AUTH_SECRET ?? process.env.NEXTAUTH_SECRET;
+  const secret =
+    process.env.AUTH_SECRET?.trim() || process.env.NEXTAUTH_SECRET?.trim();
   if (!secret) {
     return null;
   }
@@ -174,12 +211,13 @@ export async function syncSessionCookieInProxy(
     return null;
   }
 
-  const alreadyErrored = Boolean(token.error);
-  if (!alreadyErrored && !needsProviderTokenRefresh(token)) {
+  const alreadyInvalid =
+    Boolean(token.error) || isRefreshTokenRevoked(token.refreshToken);
+  if (!alreadyInvalid && !needsProviderTokenRefresh(token)) {
     return null;
   }
 
-  const refreshed = alreadyErrored
+  const refreshed = alreadyInvalid
     ? { ...token, error: "RefreshAccessTokenError" as const }
     : await refreshProviderToken(token);
 

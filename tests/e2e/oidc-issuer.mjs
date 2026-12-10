@@ -4,6 +4,17 @@ import { createServer } from "node:http";
 const issuer = new URL(process.env.AUTH_ISSUER_URL);
 const roleClaim =
   process.env.AUTH_ROLE_CLAIM || "urn:zitadel:iam:org:project:e2e-global:roles";
+const expectedBasicAuth =
+  process.env.AUTH_CLIENT_ID && process.env.AUTH_CLIENT_SECRET
+    ? `Basic ${Buffer.from(
+        `${encodeURIComponent(process.env.AUTH_CLIENT_ID)}:${encodeURIComponent(process.env.AUTH_CLIENT_SECRET)}`
+      ).toString("base64")}`
+    : null;
+
+function hasValidClientAuth(request) {
+  if (!expectedBasicAuth) return true;
+  return request.headers.authorization === expectedBasicAuth;
+}
 
 const grants = new Map();
 const refreshTokenToGrant = new Map();
@@ -32,6 +43,7 @@ function summarizeGrant(grant) {
     refreshCalls: grant.refreshCalls,
     reuseAttempts: grant.reuseAttempts,
     revokeCalls: grant.revokeCalls,
+    revokedTokens: grant.revokedTokens,
     currentRefreshToken: grant.currentRefreshToken,
     currentIdToken: grant.currentIdToken,
   };
@@ -93,6 +105,7 @@ createServer(async (request, response) => {
       refreshCalls: 0,
       reuseAttempts: 0,
       revokeCalls: 0,
+      revokedTokens: [],
     };
     grants.set(grantId, grant);
     refreshTokenToGrant.set(initialRefreshToken, grantId);
@@ -128,6 +141,9 @@ createServer(async (request, response) => {
   }
 
   if (pathname === "/oauth/v2/token" && request.method === "POST") {
+    if (!hasValidClientAuth(request)) {
+      return sendJson(response, 401, { error: "invalid_client" });
+    }
     const params = new URLSearchParams(await readBody(request));
     if (params.get("grant_type") !== "refresh_token") {
       return sendJson(response, 400, { error: "unsupported_grant_type" });
@@ -210,13 +226,17 @@ createServer(async (request, response) => {
   }
 
   if (pathname === "/oauth/v2/revoke" && request.method === "POST") {
+    if (!hasValidClientAuth(request)) {
+      return sendJson(response, 401, { error: "invalid_client" });
+    }
     const params = new URLSearchParams(await readBody(request));
     const token = params.get("token") || "";
     const grantId = refreshTokenToGrant.get(token);
     const grant = grantId ? grants.get(grantId) : null;
-    if (grant) {
+    if (grant && token === grant.currentRefreshToken) {
       grant.revoked = true;
       grant.revokeCalls += 1;
+      grant.revokedTokens.push(token);
     }
     return sendJson(response, 200, {});
   }

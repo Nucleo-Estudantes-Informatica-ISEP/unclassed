@@ -22,6 +22,7 @@ declare module "next-auth/jwt" {
   interface JWT {
     accessToken?: string;
     accessTokenExpiresAt?: number;
+    accessTokenRefreshAt?: number;
     refreshToken?: string;
     idToken?: string;
     idTokenHint?: string;

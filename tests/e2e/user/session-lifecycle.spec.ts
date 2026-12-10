@@ -338,7 +338,7 @@ test.describe("AuthNEI session renewal and revocation", () => {
     }
   });
 
-  test("app-only sign-out revokes the provider refresh token and blocks expired cookie replay", async ({
+  test("app-only sign-out revokes the provider refresh token and blocks cookie replay", async ({
     browser,
     baseURL,
   }) => {
@@ -358,11 +358,21 @@ test.describe("AuthNEI session renewal and revocation", () => {
         zitadelSub: grant.sub,
       });
 
+      const preRotationCookie = (await context.cookies()).find(
+        (c) => c.name === "authjs.session-token"
+      )?.value;
+      expect(preRotationCookie).toBeTruthy();
+
       const page = await context.newPage();
       await page.goto("/dashboard");
       await expect(page).not.toHaveURL(/\/login/);
 
-      // Capture the expired pre-refresh cookie to verify replay fails after sign-out.
+      const postRotationCookie = (await context.cookies()).find(
+        (c) => c.name === "authjs.session-token"
+      )?.value;
+      expect(postRotationCookie).toBeTruthy();
+      expect(postRotationCookie).not.toBe(preRotationCookie);
+
       const beforeLogout = await getIssuerGrant(issuerApi, grant.grantId);
       expect(beforeLogout.refreshCalls).toBe(1);
 
@@ -376,25 +386,26 @@ test.describe("AuthNEI session renewal and revocation", () => {
       expect(afterLogout.revokeCalls).toBe(1);
       expect(afterLogout.revoked).toBe(true);
 
-      // Replaying an expired session carrying the revoked refresh token fails closed.
-      const replayContext = await browser.newContext({ baseURL });
-      let replayUserId: string | undefined;
-      try {
-        replayUserId = await createFixtureSession(replayContext.request, "USER", {
-          refreshToken: afterLogout.currentRefreshToken,
-          accessTokenExpiresAt: Date.now() - 1_000,
-          idToken: afterLogout.currentIdToken,
-          zitadelSub: grant.sub,
-        });
-        const replayRes = await replayContext.request.get(
-          "/api/user/preferences"
-        );
-        expect(replayRes.status()).toBe(401);
-        expect(replayRes.headers()["set-cookie"]).toContain("Max-Age=0");
-      } finally {
-        if (replayUserId) await deleteFixtureUser(replayContext.request, replayUserId);
-        await replayContext.close();
-      }
+      // Replaying the original pre-rotation cookie (predecessor grace cache) fails closed.
+      const preRotationReplay = await fetch(`${baseURL}/api/user/preferences`, {
+        headers: { cookie: `authjs.session-token=${preRotationCookie}` },
+      });
+      expect(preRotationReplay.status).toBe(401);
+      expect(preRotationReplay.headers.get("set-cookie")).toContain(
+        "Max-Age=0"
+      );
+
+      // Replaying the still-fresh post-rotation cookie captured before sign-out also fails closed.
+      const postRotationReplay = await fetch(
+        `${baseURL}/api/user/preferences`,
+        {
+          headers: { cookie: `authjs.session-token=${postRotationCookie}` },
+        }
+      );
+      expect(postRotationReplay.status).toBe(401);
+      expect(postRotationReplay.headers.get("set-cookie")).toContain(
+        "Max-Age=0"
+      );
     } finally {
       if (userId) await deleteFixtureUser(context.request, userId);
       await context.close();

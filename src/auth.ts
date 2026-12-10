@@ -5,6 +5,8 @@ import Zitadel from "next-auth/providers/zitadel";
 import { getMissingAuthEnvVars, isAuthConfigured } from "@/lib/auth-config";
 import { getAuthNeiRoles, isAdmin } from "@/lib/auth-nei-roles";
 import {
+  computeAccessTokenRefreshAt,
+  isRefreshTokenRevoked,
   needsProviderTokenRefresh,
   parseEmailVerifiedClaim,
   refreshProviderToken,
@@ -140,10 +142,16 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
       }
 
       if (account) {
-        token.accessToken = account.access_token;
-        token.accessTokenExpiresAt = account.expires_at
+        const issuedAt = Date.now();
+        const accessTokenExpiresAt = account.expires_at
           ? account.expires_at * 1000
           : undefined;
+        token.accessToken = account.access_token;
+        token.accessTokenExpiresAt = accessTokenExpiresAt;
+        token.accessTokenRefreshAt =
+          typeof accessTokenExpiresAt === "number"
+            ? computeAccessTokenRefreshAt(issuedAt, accessTokenExpiresAt)
+            : undefined;
         token.refreshToken = account.refresh_token;
         token.error = undefined;
       }
@@ -182,7 +190,7 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
         return token;
       }
 
-      if (token.error) {
+      if (token.error || isRefreshTokenRevoked(token.refreshToken)) {
         return null;
       }
 
