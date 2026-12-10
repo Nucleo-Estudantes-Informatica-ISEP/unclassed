@@ -338,6 +338,8 @@ test.describe("AuthNEI session renewal and revocation", () => {
       expect(afterRefresh.refreshCalls).toBe(1);
 
       // Shared sign-out uses the refreshed id_token_hint, clears cookie, and revokes refresh token.
+      const postLogoutRedirectUri =
+        process.env.AUTH_POST_LOGOUT_REDIRECT_URI || new URL("/", baseURL).href;
       const endSessionRequest = page.waitForRequest((req) =>
         req.url().startsWith(`${ISSUER_URL}/oidc/v1/end_session`)
       );
@@ -352,8 +354,11 @@ test.describe("AuthNEI session renewal and revocation", () => {
       expect(endSessionUrl.searchParams.get("id_token_hint")).toBe(
         afterRefresh.currentIdToken
       );
+      expect(endSessionUrl.searchParams.get("post_logout_redirect_uri")).toBe(
+        postLogoutRedirectUri
+      );
 
-      await expect(page).toHaveURL(/\/$/);
+      await expect(page).toHaveURL(postLogoutRedirectUri);
       const afterSignOut = await getIssuerGrant(issuerApi, grant.grantId);
       expect(afterSignOut.revokeCalls).toBe(1);
       expect(afterSignOut.revoked).toBe(true);
