@@ -27,7 +27,7 @@ const AuthLayout: React.FC<AuthLayoutProps> = ({ children }) => {
               <span className="text-white">Unclassed</span>
             </p>
             <p className="mt-4 text-white/85 max-w-sm">
-              A plataforma feita por estudantes do DEI-ISEP para simplificar as
+              A plataforma feita por estudantes do NEI-ISEP para simplificar as
               tuas permutas de turma.
             </p>
           </div>
