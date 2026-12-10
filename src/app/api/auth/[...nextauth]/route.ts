@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 
 import { defineHandler } from "@/lib/defineHandler";
 import {
-  hasSessionCookieDeletion,
+  isSessionCookieDeletionOnly,
   isSupersededSessionRequest,
   stripSessionSetCookies,
 } from "@/lib/session-cookie";
@@ -29,7 +29,7 @@ export const GET = defineHandler({
     if (
       isSessionEndpoint &&
       response.ok &&
-      hasSessionCookieDeletion(response) &&
+      isSessionCookieDeletionOnly(response) &&
       (await isSupersededSessionRequest(request))
     ) {
       return stripSessionSetCookies(response);
@@ -45,12 +45,12 @@ export const POST = defineHandler({
       isSessionEndpoint && (await isSupersededSessionRequest(request));
     const response = await handlers.POST(request);
     // Preserve Auth.js CSRF validation on POST /api/auth/session, and strip
-    // session-cookie Max-Age=0 deletions if the predecessor was already
-    // superseded before or while Auth.js processed the request.
+    // deletion-only session-cookie Max-Age=0 wipes if the predecessor was
+    // already superseded before or while Auth.js processed the request.
     if (
       isSessionEndpoint &&
       response.ok &&
-      hasSessionCookieDeletion(response) &&
+      isSessionCookieDeletionOnly(response) &&
       (supersededBefore || (await isSupersededSessionRequest(request)))
     ) {
       return stripSessionSetCookies(response);

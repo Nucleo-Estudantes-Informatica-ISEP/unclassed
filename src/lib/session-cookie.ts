@@ -198,11 +198,18 @@ function isSessionSetCookieHeader(header: string) {
   );
 }
 
-export function hasSessionCookieDeletion(response: Response): boolean {
-  return response.headers.getSetCookie().some((header) => {
-    if (!isSessionSetCookieHeader(header)) return false;
-    return /(?:^|;\s*)max-age=0(?:;|$)/i.test(header);
-  });
+function isSessionCookieDeletionHeader(header: string) {
+  return /(?:^|;\s*)max-age=0(?:;|$)/i.test(header);
+}
+
+export function isSessionCookieDeletionOnly(response: Response): boolean {
+  const sessionCookies = response.headers
+    .getSetCookie()
+    .filter(isSessionSetCookieHeader);
+  return (
+    sessionCookies.length > 0 &&
+    sessionCookies.every(isSessionCookieDeletionHeader)
+  );
 }
 
 export function stripSessionSetCookies(response: Response): Response {

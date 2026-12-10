@@ -301,6 +301,98 @@ test("GET and POST /api/auth/session strip session deletion if the grace window 
       headers: { cookie: `${cookieName}=${staleCookie}` },
     })
   );
+  expect(handlers.GET).toHaveBeenCalledOnce();
   expect(getRes.status).toBe(200);
   expect(getRes.headers.getSetCookie().join("; ")).not.toContain(cookieName);
+});
+
+test("GET and POST /api/auth/session preserve replacement session cookies with obsolete chunk deletions", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2026-12-09T12:00:00Z"));
+  const secret = "route-test-auth-secret-at-least-32-chars";
+  const cookieName = "authjs.session-token";
+  vi.stubEnv("AUTH_SECRET", secret);
+  vi.stubEnv("AUTH_URL", "");
+  vi.stubEnv("NEXTAUTH_URL", "");
+
+  const staleToken = {
+    sub: "user-1",
+    zitadelSub: "zitadel-sub-1",
+    accessToken: "at-1",
+    accessTokenExpiresAt: Date.now() - 1_000,
+    refreshToken: "rt-1",
+  };
+  const staleCookie = await encode({
+    token: staleToken,
+    secret,
+    salt: cookieName,
+  });
+
+  const runMixedRenewalCheck = async (method: "GET" | "POST") => {
+    resetRefreshStateForTests();
+    vi.setSystemTime(new Date("2026-12-09T12:00:00Z"));
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          Response.json({
+            access_token: "at-2",
+            expires_in: 600,
+            refresh_token: "rt-2",
+          })
+        )
+        .mockResolvedValueOnce(
+          Response.json({ sub: "zitadel-sub-1", email_verified: true })
+        )
+    );
+
+    await refreshProviderToken(staleToken, {
+      issuer: "https://auth.example.test",
+      clientId: "client-id",
+      clientSecret: "client-secret",
+    });
+
+    // Enter handler while still within the 15s grace window; expire mid-handler
+    // after Auth.js has already encoded the replacement cookie and cleaned up
+    // obsolete chunks from a chunked-to-unchunked resize.
+    vi.advanceTimersByTime(REFRESH_GRACE_MS - 10);
+    const handlerMock =
+      method === "GET" ? vi.mocked(handlers.GET) : vi.mocked(handlers.POST);
+    handlerMock.mockImplementationOnce(async () => {
+      vi.advanceTimersByTime(50);
+      const res = NextResponse.json({ user: { id: "user-1" } }, { status: 200 });
+      res.cookies.set(`${cookieName}.0`, "", { maxAge: 0, path: "/" });
+      res.cookies.set(`${cookieName}.1`, "", { maxAge: 0, path: "/" });
+      res.cookies.set(cookieName, "new-rotated-jwe", {
+        httpOnly: true,
+        path: "/",
+      });
+      return res;
+    });
+
+    const response =
+      method === "GET"
+        ? await GET(
+            new NextRequest("http://localhost:3000/api/auth/session", {
+              headers: { cookie: `${cookieName}=${staleCookie}` },
+            })
+          )
+        : await POST(
+            new NextRequest("http://localhost:3000/api/auth/session", {
+              method: "POST",
+              headers: { cookie: `${cookieName}=${staleCookie}` },
+            })
+          );
+
+    expect(response.status).toBe(200);
+    const setCookies = response.headers.getSetCookie();
+    expect(setCookies).toHaveLength(3);
+    expect(setCookies.join("; ")).toContain(`${cookieName}=new-rotated-jwe`);
+    expect(setCookies.join("; ")).toContain(`${cookieName}.0=`);
+    expect(setCookies.join("; ")).toContain(`${cookieName}.1=`);
+  };
+
+  await runMixedRenewalCheck("GET");
+  await runMixedRenewalCheck("POST");
 });
