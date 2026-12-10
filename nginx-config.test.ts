@@ -26,3 +26,11 @@ test.each(["nginx.conf", "deploy.sh"])(
     expect(logs[0][1]).toBe("unclassed");
   }
 );
+
+test.each(["nginx.conf", "deploy.sh"])(
+  "%s keeps client traffic sticky to one upstream app process",
+  (file) => {
+    const config = readFileSync(file, "utf8");
+    expect(config).toMatch(/upstream\s+\w+\s*\{[^}]*\bip_hash;/);
+  }
+);

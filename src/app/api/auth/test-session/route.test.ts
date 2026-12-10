@@ -134,6 +134,39 @@ describe("POST /api/auth/test-session", () => {
     expect(res.status).toBe(200);
     expect((await res.json()).role).toBe("USER");
   });
+
+  test("applies optional refresh fixture overrides when provided in JSON body", async () => {
+    const res = await POST(
+      makeRequest("http://localhost/api/auth/test-session?role=ADMIN", VALID_SECRET, "POST", {
+        refreshToken: "rt-fixture-1",
+        accessTokenExpiresAt: 123_456,
+        idToken: "id-fixture-1",
+        zitadelSub: "sub-fixture-1",
+      })
+    );
+    expect(res.status).toBe(200);
+    expect(vi.mocked(encode)).toHaveBeenCalledWith(
+      expect.objectContaining({
+        token: expect.objectContaining({
+          refreshToken: "rt-fixture-1",
+          accessTokenExpiresAt: 123_456,
+          idToken: "id-fixture-1",
+          idTokenHint: "id-fixture-1",
+          zitadelSub: "sub-fixture-1",
+        }),
+      })
+    );
+  });
+
+  test("rejects invalid JSON fixture overrides with 400", async () => {
+    const res = await POST(
+      makeRequest("http://localhost/api/auth/test-session", VALID_SECRET, "POST", {
+        unknownField: true,
+      })
+    );
+    expect(res.status).toBe(400);
+    expect(userRepo.create).not.toHaveBeenCalled();
+  });
 });
 
 describe("DELETE /api/auth/test-session", () => {

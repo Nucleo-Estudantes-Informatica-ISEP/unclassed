@@ -31,12 +31,14 @@ test("shared sign-out clears the Unclassed session and follows the AuthNEI retur
   if (!configuredIssuer)
     throw new Error("AUTH_ISSUER_URL is required for shared sign-out testing");
   const issuer = new URL(configuredIssuer).origin;
+  const postLogoutRedirectUri =
+    process.env.AUTH_POST_LOGOUT_REDIRECT_URI || new URL("/", baseURL).href;
   await page.route(
     (url) => url.origin === issuer,
     (route) =>
       route.fulfill({
         status: 302,
-        headers: { location: new URL("/", baseURL).href },
+        headers: { location: postLogoutRedirectUri },
       })
   );
 
@@ -54,9 +56,9 @@ test("shared sign-out clears the Unclassed session and follows the AuthNEI retur
   expect(endSession.origin).toBe(issuer);
   expect(endSession.pathname).toMatch(/\/end_session$/);
   expect(endSession.searchParams.get("post_logout_redirect_uri")).toBe(
-    process.env.AUTH_POST_LOGOUT_REDIRECT_URI ?? new URL("/", baseURL).href
+    postLogoutRedirectUri
   );
-  await expect(page).toHaveURL(/\/$/);
+  await expect(page).toHaveURL(postLogoutRedirectUri);
   await page.goto("/dashboard");
   await expect(page).toHaveURL(/\/login/);
 });

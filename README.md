@@ -643,8 +643,8 @@ Run Playwright and the sample match endpoint against a fresh, disposable MongoDB
 
 1. Install the browser with `pnpm exec playwright install chromium`.
 2. Set `DATABASE_URL` to the disposable replica set and run `pnpm schema:deploy` followed by `pnpm seed`.
-3. Use a shell with the local app environment loaded. Set `APP_BASE_URL` and `NEXT_PUBLIC_APP_URL` to `http://localhost:3000`, `AUTH_POST_LOGOUT_REDIRECT_URI` to `http://localhost:3000/`, `AUTH_TRUST_HOST=true` and `ENABLE_CRON_SCHEDULER=false`. Supply test-only values for `AUTH_SECRET`, `AUTH_CLIENT_ID`, `AUTH_CLIENT_SECRET`, `CRON_SECRET` and `E2E_TEST_SECRET`. The Playwright runner and dev server must receive the same `E2E_TEST_SECRET`.
-4. Run `pnpm test:e2e` with ports 3000 and 3418 free. Playwright starts the dev server and the local fixture OIDC issuer. Use `pnpm exec playwright show-report` to inspect failures.
+3. Use a shell with the local app environment loaded. Set `APP_BASE_URL` and `NEXT_PUBLIC_APP_URL` to `http://localhost:3000`, `AUTH_TRUST_HOST=true` and `ENABLE_CRON_SCHEDULER=false`. Supply test-only values for `AUTH_SECRET`, `AUTH_CLIENT_ID`, `AUTH_CLIENT_SECRET`, `CRON_SECRET` and `E2E_TEST_SECRET`. The Playwright runner and dev server must receive the same `E2E_TEST_SECRET`.
+4. Run `pnpm test:e2e` with ports 3000 and 3418 free. Playwright starts the dev server and the local fixture OIDC issuer with the same `AUTH_POST_LOGOUT_REDIRECT_URI`. The default return is the home URL at `PLAYWRIGHT_BASE_URL` (`http://localhost:3000/`). Use `pnpm exec playwright show-report` to inspect failures.
 
 Playwright covers both request wizards, back navigation, request creation and tracking, reciprocal match review and acceptance, and visitor, USER and ADMIN access. The PR workflow runs Playwright separately from Vitest. The required `Lint, typecheck, test & build` check reports success only after application checks and Playwright pass.
 

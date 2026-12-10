@@ -143,6 +143,7 @@ Rules:
 - GlitchTip is an optional Coolify service. `src/lib/sanitizeMonitoringEvent.ts` is the SDK privacy boundary for exceptions and forwarded Pino logs; preserve exception stacks and correlation IDs while excluding request/user payloads. Server and browser DSNs are set separately, and browser values are build-time configuration.
 - Use `src/lib/logger.ts` for server logs. `defineHandler` supplies request context through `withRequestLogContext`; matching and scheduled jobs use `withJobExecution`. Log only approved metadata, and use `safeError` for exception types instead of logging raw exceptions.
 - AuthNEI is the source of truth for `name`, `email`, and email verification status. Unclassed may retain local copies for synchronization or compatibility, but these fields must not be editable through Unclassed profile preferences. `phone` remains Unclassed-owned and editable because the current OIDC integration does not request or synchronize the `phone` or `phone_verified` claims. `emailNotifications` and `sharePhoneOnMatch` are also Unclassed-owned preferences.
+- Ordinary page and API requests renew expired provider tokens in `src/proxy.ts` (`syncSessionCookieInProxy` + `src/lib/auth-refresh.ts`) so rotated AuthNEI refresh tokens and refreshed roles reach both the browser `Set-Cookie` header and the forwarded request `Cookie` header. Keep `src/lib/auth-refresh.ts` and `src/lib/session-cookie.ts` free of `@/lib/env` and Prisma imports so `src/proxy.ts` stays lightweight and fails open on seasonal closure. Sign-out evicts cached rotations and revokes the provider refresh token via `/oauth/v2/revoke`. See [docs/auth-session-lifecycle.md](docs/auth-session-lifecycle.md).
 
 ## API conventions
 
@@ -200,7 +201,7 @@ Playwright specs in `tests/e2e/` run separately from Vitest. See [Development fi
 - The proxy serves the seasonal closure notice for app pages. API routes still receive request IDs and continue normally.
 
 - `CronScheduler` start/stop manages timers only; registry, lock, execution-store, and handler changes belong in their modules under `src/services/cron/`.
-- Keep the startup completion flag, cron scheduler singleton, and shutdown-hook registration shared within the Node.js process because Next.js can load instrumentation and health handlers in separate bundles.
+- Keep the startup completion flag, cron scheduler singleton, shutdown-hook registration, and AuthNEI refresh coordinator state (`src/lib/auth-refresh.ts`) shared on `globalThis` within the Node.js process because Next.js can load proxy, instrumentation, App Router pages, and route handlers in separate bundles.
 - `ENABLE_CRON_SCHEDULER=true` starts in-process jobs. Avoid multiple local instances against one database unless testing lock behavior.
 - A green `pnpm build` is not a substitute for the separate required `pnpm typecheck` gate.
 - `/api/matching` and detailed `GET /api/health` accept the cron bearer secret. `/api/admin/cron` requires an `ADMIN` session. Keep those boundaries separate. See the [security audit](docs/security-audit-98.md) for the route inventory.
