@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test } from "../test";
 
 const viewports = {
   desktop: { width: 1280, height: 720 },
@@ -11,6 +11,7 @@ for (const [name, viewport] of Object.entries(viewports)) {
   }) => {
     await page.setViewportSize(viewport);
     await page.goto("/dashboard");
+    await expect(page.getByRole("heading", { name: "Dashboard" })).toBeVisible();
     await page.getByRole("button", { name: "Menu da conta" }).click();
 
     const accountLink = page.getByRole("link", { name: "Gerir conta no AuthNEI" });

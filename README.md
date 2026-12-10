@@ -639,9 +639,18 @@ Check:
 
 ## Development fixtures
 
-Run Playwright and the sample match endpoint against a disposable MongoDB replica set named `unclassed_e2e`. The Playwright session endpoint also requires `E2E_TEST_SECRET`. Both fixture routes are available only through `pnpm dev`.
+Run Playwright and the sample match endpoint against a fresh, disposable MongoDB replica-set database named `unclassed_e2e`. Both fixture routes are available only through `pnpm dev`.
 
-Run `pnpm test:e2e` with the app port free. Playwright starts the fixture OIDC issuer on port 3418 and launches the dev server with that issuer configured. An existing server is reused, so stop it first unless it was started with `AUTH_ISSUER_URL=http://127.0.0.1:3418`.
+1. Install the browser with `pnpm exec playwright install chromium`.
+2. Set `DATABASE_URL` to the disposable replica set and run `pnpm schema:deploy` followed by `pnpm seed`.
+3. Use a shell with the local app environment loaded. Set `APP_BASE_URL` and `NEXT_PUBLIC_APP_URL` to `http://localhost:3000`, `AUTH_POST_LOGOUT_REDIRECT_URI` to `http://localhost:3000/`, `AUTH_TRUST_HOST=true` and `ENABLE_CRON_SCHEDULER=false`. Supply test-only values for `AUTH_SECRET`, `AUTH_CLIENT_ID`, `AUTH_CLIENT_SECRET`, `CRON_SECRET` and `E2E_TEST_SECRET`. The Playwright runner and dev server must receive the same `E2E_TEST_SECRET`.
+4. Run `pnpm test:e2e` with ports 3000 and 3418 free. Playwright starts the dev server and the local fixture OIDC issuer. Use `pnpm exec playwright show-report` to inspect failures.
+
+Playwright covers both request wizards, back navigation, request creation and tracking, reciprocal match review and acceptance, and visitor, USER and ADMIN access. The PR workflow runs Playwright separately from Vitest. The required `Lint, typecheck, test & build` check reports success only after application checks and Playwright pass.
+
+### Real AuthNEI staging smoke
+
+After deploying to staging, open a fresh browser session and visit `/dashboard` on the staging URL. Confirm Unclassed redirects to sign-in. Select **Continuar para o login**, verify the browser reaches the configured staging AuthNEI issuer, and complete login with a dedicated staging account with a verified email. Confirm the callback returns to the Unclassed staging origin, the dashboard loads, and reopening it still shows the signed-in account. Sign out from Unclassed and confirm that opening the dashboard redirects to sign-in again. Record the deployment revision, environment and outcome without storing credentials or session data.
 
 ## Recommended First Steps for New Contributors
 

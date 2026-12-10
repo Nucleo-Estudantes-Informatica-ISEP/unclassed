@@ -59,6 +59,7 @@ pnpm typecheck  # tsc --noEmit
 pnpm test       # Vitest unit test suite (fast, database-independent)
 pnpm test:unit  # alias for unit test suite
 pnpm test:integration # Vitest integration tests against MongoDB replica set
+pnpm test:e2e   # Playwright against a disposable unclassed_e2e replica-set database
 pnpm build      # production build; see Gotchas
 pnpm generate   # Prisma client generation
 pnpm sync       # compatibility alias for schema:deploy
@@ -191,6 +192,8 @@ Before finishing a change:
 7. State exactly what could not be exercised (for example, real OIDC, SMTP, cron, or production MongoDB) rather than implying it passed.
 
 `pnpm test` (or `pnpm test:unit`) runs Vitest over unit test files (`*.test.ts`/`*.spec.ts`, excluding `*.integration.test.ts`) fast and without database dependencies. `pnpm test:integration` runs integration tests (`tests/integration/**/*.integration.test.ts`) against a MongoDB replica set (`DATABASE_URL` must point to an isolated database with "test" or "integration" in its name). Direct `prisma` access is confined to `src/application/repositories/`; tests and test helpers use repository abstractions. Colocate a unit test next to the file it covers; import `test` from `vitest`, and use either Vitest expectations or `node:assert`. Coverage is still thin — add a focused regression test for non-trivial pure logic or a regression fix, but don't assume prior behavior is covered just because the suite is green.
+
+Playwright specs in `tests/e2e/` run separately from Vitest. See [Development fixtures](README.md#development-fixtures) for local setup and the real AuthNEI staging smoke. The required PR quality check depends on the Playwright result.
 
 ## Gotchas
 

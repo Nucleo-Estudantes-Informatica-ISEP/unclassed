@@ -10,7 +10,10 @@ export default defineConfig({
   globalTeardown: "./tests/e2e/global-teardown.ts",
   fullyParallel: true,
   forbidOnly: !!process.env.CI,
+  failOnFlakyTests: !!process.env.CI,
+  workers: process.env.CI ? 2 : undefined,
   retries: process.env.CI ? 1 : 0,
+  reporter: [["list"], ["html", { open: "never" }]],
   use: {
     baseURL,
     trace: "on-first-retry",
@@ -23,7 +26,6 @@ export default defineConfig({
     {
       command: "pnpm dev",
       url: `${baseURL}/api/health`,
-      reuseExistingServer: true,
       timeout: 120_000,
     },
   ],
