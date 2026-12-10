@@ -1,4 +1,6 @@
-import { expect, request, test, type APIRequestContext } from "@playwright/test";
+import { request, type APIRequestContext } from "@playwright/test";
+
+import { expect, suppressDevReloads, test } from "../test";
 
 const ISSUER_URL = process.env.AUTH_ISSUER_URL ?? "http://127.0.0.1:3418";
 const E2E_SECRET = process.env.E2E_TEST_SECRET;
@@ -109,6 +111,7 @@ test.describe("AuthNEI session renewal and revocation", () => {
       expect(initialSessionCookie).toBeTruthy();
 
       // First renewal: ordinary page navigation triggers refresh in proxy, persists cookie, and renders /dashboard.
+      await suppressDevReloads(context);
       const page = await context.newPage();
       await page.goto("/dashboard");
       await expect(page).not.toHaveURL(/\/login/);
@@ -282,6 +285,7 @@ test.describe("AuthNEI session renewal and revocation", () => {
         cookies.find((c) => c.name === "authjs.session-token")?.value ?? ""
       ).toBe("");
 
+      await suppressDevReloads(context);
       const page = await context.newPage();
       await page.goto("/dashboard");
       await expect(page).toHaveURL(/\/login/);
@@ -330,6 +334,7 @@ test.describe("AuthNEI session renewal and revocation", () => {
         zitadelSub: grant.sub,
       });
 
+      await suppressDevReloads(context);
       const page = await context.newPage();
       await page.goto("/dashboard");
       await expect(page).not.toHaveURL(/\/login/);
@@ -397,6 +402,7 @@ test.describe("AuthNEI session renewal and revocation", () => {
       )?.value;
       expect(preRotationCookie).toBeTruthy();
 
+      await suppressDevReloads(context);
       const page = await context.newPage();
       await page.goto("/dashboard");
       await expect(page).not.toHaveURL(/\/login/);
