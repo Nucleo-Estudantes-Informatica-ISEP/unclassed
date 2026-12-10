@@ -66,12 +66,8 @@ export function useSwapRequestWizardForm<
       toast.success(successMessage);
       form.reset();
       const requestType = endpoint.includes("/bundle") ? "bundle" : "single";
-      setTimeout(
-        () =>
-          router.push(
-            `/swap-requests?type=${requestType}&requestId=${result.id}`
-          ),
-        1200
+      router.push(
+        `/swap-requests?type=${requestType}&requestId=${result.id}`
       );
     } catch (error) {
       logger.error(errorLogLabel);

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { ArrowLeftRight, Check, Package2 } from "lucide-react";
 
@@ -18,9 +18,9 @@ import {
 } from "@/components/ui/step-wizard";
 import BundleSwapRequestForm from "@/components/forms/BundleSwapRequestForm";
 import SingleSwapRequestForm from "@/components/forms/SingleSwapRequestForm";
-import { RequestStatusPanel } from "@/components/swap-requests/RequestStatusPanel";
-import { MatchReviewStep } from "@/components/swap-requests/MatchReviewStep";
 import { ContactRevealStep } from "@/components/swap-requests/ContactRevealStep";
+import { MatchReviewStep } from "@/components/swap-requests/MatchReviewStep";
+import { RequestStatusPanel } from "@/components/swap-requests/RequestStatusPanel";
 
 import { getRequestWizardSteps, type RequestType } from "./requestWizardSteps";
 
@@ -45,36 +45,46 @@ interface SwapRequestsClientProps {
   initialGuidanceMode: WizardGuidanceMode;
 }
 
-export default function SwapRequestsClient({
+type TrackedRequest = { type: RequestType; id: string };
+
+export default function SwapRequestsClient(props: SwapRequestsClientProps) {
+  const searchParams = useSearchParams();
+  const type = searchParams.get("type");
+  const requestId = searchParams.get("requestId");
+  const trackedRequest: TrackedRequest | null =
+    (type === "single" || type === "bundle") && requestId
+      ? { type, id: requestId }
+      : null;
+
+  // Use fresh wizard state when navigation opens a different saved request.
+  return (
+    <SwapRequestWizard
+      {...props}
+      key={
+        trackedRequest ? `${trackedRequest.type}:${trackedRequest.id}` : "new"
+      }
+      trackedRequest={trackedRequest}
+    />
+  );
+}
+
+function SwapRequestWizard({
   currentUserId,
   initialGuidanceMode,
-}: SwapRequestsClientProps) {
-  const searchParams = useSearchParams();
-  const [requestType, setRequestType] = useState<RequestType | null>(null);
-  const [currentStepIndex, setCurrentStepIndex] = useState(0);
-  const [trackedRequestId, setTrackedRequestId] = useState<string | null>(
-    null
+  trackedRequest,
+}: SwapRequestsClientProps & {
+  trackedRequest: TrackedRequest | null;
+}) {
+  const [requestType, setRequestType] = useState<RequestType | null>(
+    trackedRequest?.type ?? null
   );
+  const [currentStepIndex, setCurrentStepIndex] = useState(
+    trackedRequest ? 2 : 0
+  );
+  const trackedRequestId = trackedRequest?.id;
   const [matchId, setMatchId] = useState<string | null>(null);
   const steps = getRequestWizardSteps(requestType, Boolean(trackedRequestId));
   const currentStep = steps[currentStepIndex];
-
-  // Restore an in-progress/completed request from its bookmarkable URL
-  // (?type=...&requestId=...) so a student who closes the tab mid-flow, or
-  // returns later to check status, lands back where they left off instead
-  // of restarting the create flow.
-  useEffect(() => {
-    const type = searchParams.get("type");
-    const requestId = searchParams.get("requestId");
-
-    if ((type === "single" || type === "bundle") && requestId) {
-      setRequestType(type);
-      setTrackedRequestId(requestId);
-      setCurrentStepIndex(2);
-    }
-    // Only meant to run once, off the URL present on first load.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
 
   return (
     <div className="bg-background w-full py-8">
@@ -164,7 +174,10 @@ export default function SwapRequestsClient({
           )}
 
           {currentStepIndex === 4 && matchId && (
-            <ContactRevealStep matchId={matchId} currentUserId={currentUserId} />
+            <ContactRevealStep
+              matchId={matchId}
+              currentUserId={currentUserId}
+            />
           )}
 
           {requestType === "single" &&

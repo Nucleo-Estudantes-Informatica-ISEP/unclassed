@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test } from "../test";
 
 test("app-only sign-out clears the Unclassed session and returns home", async ({
   page,

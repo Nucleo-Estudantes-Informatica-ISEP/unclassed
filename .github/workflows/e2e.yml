@@ -1,21 +1,17 @@
 name: E2E
 
 on:
-  pull_request:
-    branches: [dev, main]
+  workflow_call:
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: e2e-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   e2e:
     name: Playwright E2E tests
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     env:
       DATABASE_URL: mongodb://127.0.0.1:27017/unclassed_e2e?replicaSet=rs0&directConnection=true
       APP_BASE_URL: http://localhost:3000
@@ -68,6 +64,9 @@ jobs:
 
       - name: Deploy Prisma schema
         run: pnpm schema:deploy
+
+      - name: Seed the subject and class catalog
+        run: pnpm seed
 
       - name: Install Playwright browsers
         run: pnpm exec playwright install --with-deps chromium
