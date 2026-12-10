@@ -519,4 +519,51 @@ describe("syncSessionCookieInProxy", () => {
       await syncSessionCookieInProxy(emptyFirstReq, new Headers(emptyFirstReq.headers))
     ).toBeNull();
   });
+
+  test("rejects a delayed superseded predecessor locally without clearing the browser's newer cookie", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-09T12:00:00Z"));
+    try {
+      const cookieName = "authjs.session-token";
+      const oldCookie = await encodeSessionCookie(makeToken(), cookieName);
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(
+          Response.json({
+            access_token: "at-2",
+            expires_in: 600,
+            refresh_token: "rt-2",
+          })
+        )
+        .mockResolvedValueOnce(
+          Response.json({ sub: "zitadel-sub-1", email_verified: true })
+        );
+      vi.stubGlobal("fetch", fetchMock);
+
+      const firstReq = new NextRequest("http://localhost:3000/dashboard", {
+        headers: { cookie: `${cookieName}=${oldCookie}` },
+      });
+      const firstMutations = await syncSessionCookieInProxy(
+        firstReq,
+        new Headers(firstReq.headers)
+      );
+      expect(firstMutations).toHaveLength(1);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      // Advance past the 15s grace window and submit a late request with oldCookie.
+      vi.advanceTimersByTime(16_000);
+      const lateReq = new NextRequest("http://localhost:3000/api/matches", {
+        headers: { cookie: `theme=dark; ${cookieName}=${oldCookie}` },
+      });
+      const lateHeaders = new Headers(lateReq.headers);
+      const lateMutations = await syncSessionCookieInProxy(lateReq, lateHeaders);
+
+      // Fails closed on the stale request without calling provider or emitting Max-Age=0.
+      expect(lateHeaders.get("cookie")).toBe("theme=dark");
+      expect(lateMutations).toBeNull();
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -101,22 +101,30 @@ function formUrlEncode(value: string) {
   return new URLSearchParams({ value }).toString().slice("value=".length);
 }
 
+function trimOptional(value?: string) {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : undefined;
+}
+
 function resolveConfig(config?: RefreshProviderConfig) {
-  const issuer = (config?.issuer ?? process.env.AUTH_ISSUER_URL)?.replace(
-    /\/+$/,
-    ""
+  const issuer = trimOptional(
+    config?.issuer ?? process.env.AUTH_ISSUER_URL
+  )?.replace(/\/+$/, "");
+  const clientId = trimOptional(config?.clientId ?? process.env.AUTH_CLIENT_ID);
+  const clientSecret = trimOptional(
+    config?.clientSecret ?? process.env.AUTH_CLIENT_SECRET
   );
-  const clientId = config?.clientId ?? process.env.AUTH_CLIENT_ID;
-  const clientSecret = config?.clientSecret ?? process.env.AUTH_CLIENT_SECRET;
-  const roleClaim = config?.roleClaim ?? process.env.AUTH_ROLE_CLAIM;
+  const roleClaim = trimOptional(
+    config?.roleClaim ?? process.env.AUTH_ROLE_CLAIM
+  );
   const debug = config?.debug ?? process.env.AUTH_DEBUG === "true";
   const timeoutMs = config?.timeoutMs ?? REFRESH_TIMEOUT_MS;
 
   return {
     issuer: issuer || undefined,
-    clientId: clientId || undefined,
-    clientSecret: clientSecret || undefined,
-    roleClaim: roleClaim || undefined,
+    clientId,
+    clientSecret,
+    roleClaim,
     debug,
     timeoutMs,
     onError: config?.onError,
@@ -229,6 +237,22 @@ export function isRefreshTokenRevoked(
   if (!refreshToken) return false;
   const state = getCoordinatorState();
   return isKeyRevoked(state, hashRefreshToken(refreshToken), now);
+}
+
+export function isSupersededRefreshToken(
+  refreshToken?: string | null,
+  now = Date.now()
+): boolean {
+  if (!refreshToken) return false;
+  const state = getCoordinatorState();
+  pruneRotationTracking(state, now);
+  pruneRecentCache(state, now);
+  const key = hashRefreshToken(refreshToken);
+  return (
+    state.rotations.has(key) &&
+    !isKeyRevoked(state, key, now) &&
+    !state.recentSuccess.has(key)
+  );
 }
 
 export function needsProviderTokenRefresh(
@@ -500,6 +524,7 @@ export async function refreshProviderToken(
   const tokenKey = hashRefreshToken(refreshToken);
   const now = Date.now();
   pruneRecentCache(state, now);
+  pruneRotationTracking(state, now);
 
   if (isKeyRevoked(state, tokenKey, now)) {
     return invalidateProviderSession(token);
@@ -516,6 +541,12 @@ export async function refreshProviderToken(
       cached.credentials.zitadelSub === token.zitadelSub)
   ) {
     return applyRefreshedCredentials(token, cached.credentials);
+  }
+
+  // Never resubmit a known already-rotated predecessor after its grace window
+  // expires, or the provider's reuse detection can revoke the active grant.
+  if (state.rotations.has(tokenKey)) {
+    return invalidateProviderSession(token);
   }
 
   let pending = state.inFlight.get(tokenKey);
@@ -610,6 +641,7 @@ export function evictRefreshTokenCache(
       markKeyRevoked(state, key, now, options.ttlMs);
     }
     state.recentSuccess.delete(key);
+    state.rotations.delete(key);
     const previous: string | undefined = state.replacedFrom.get(key)?.prevKey;
     state.replacedFrom.delete(key);
     key = previous;
@@ -670,66 +702,90 @@ export async function revokeProviderRefreshToken(
   const tokenKey = hashRefreshToken(refreshToken);
   const cachedEntry = state.recentSuccess.get(tokenKey);
 
-  // Walk rotation tracking forward independently of the 15s grace cache so a
-  // delayed sign-out or a post-rotation userinfo failure still finds and
-  // revokes the active successor token.
+  // Walk completed rotations forward and await any in-flight refresh at the
+  // tail of the chain so sign-out revokes the latest active provider token
+  // even across multi-hop rotations or post-rotation userinfo failures.
   let latestToken = refreshToken;
   let maxExpiresAt = Math.max(
     config?.accessTokenExpiresAt ?? 0,
     cachedEntry?.credentials.accessTokenExpiresAt ?? 0
   );
-  const forwardTokens: string[] = [];
+  const chainTokens: string[] = [refreshToken];
   let cursorKey = tokenKey;
-  const visitedForward = new Set<string>([cursorKey]);
+  const visitedKeys = new Set<string>([cursorKey]);
+  const initialRevokeTtlMs = resolveRevokedTtlMs(maxExpiresAt, now);
+
+  // Mark the incoming token revoked immediately before awaiting any in-flight
+  // rotation so concurrent refreshes cannot repopulate the grace cache.
+  markKeyRevoked(state, tokenKey, now, initialRevokeTtlMs);
+
   while (true) {
     const tracked = state.rotations.get(cursorKey);
-    if (!tracked || visitedForward.has(tracked.nextKey)) break;
-    visitedForward.add(tracked.nextKey);
-    state.rotations.delete(cursorKey);
-    forwardTokens.push(tracked.nextToken);
-    latestToken = tracked.nextToken;
-    if (tracked.accessTokenExpiresAt) {
-      maxExpiresAt = Math.max(maxExpiresAt, tracked.accessTokenExpiresAt);
+    if (tracked && !visitedKeys.has(tracked.nextKey)) {
+      visitedKeys.add(tracked.nextKey);
+      state.rotations.delete(cursorKey);
+      chainTokens.push(tracked.nextToken);
+      latestToken = tracked.nextToken;
+      if (tracked.accessTokenExpiresAt) {
+        maxExpiresAt = Math.max(maxExpiresAt, tracked.accessTokenExpiresAt);
+      }
+      markKeyRevoked(
+        state,
+        tracked.nextKey,
+        Date.now(),
+        resolveRevokedTtlMs(maxExpiresAt, Date.now())
+      );
+      cursorKey = tracked.nextKey;
+      continue;
     }
-    cursorKey = tracked.nextKey;
+
+    const pending = state.inFlight.get(cursorKey);
+    if (!pending) {
+      break;
+    }
+
+    const outcome = await pending.catch(() => null);
+    let nextToken: string | undefined;
+    if (outcome?.ok) {
+      nextToken = outcome.credentials.refreshToken;
+      maxExpiresAt = Math.max(
+        maxExpiresAt,
+        outcome.credentials.accessTokenExpiresAt
+      );
+    } else if (outcome && !outcome.ok && outcome.rotatedRefreshToken) {
+      nextToken = outcome.rotatedRefreshToken;
+    }
+
+    if (!nextToken) {
+      break;
+    }
+
+    const nextKey = hashRefreshToken(nextToken);
+    state.rotations.delete(cursorKey);
+    if (visitedKeys.has(nextKey)) {
+      break;
+    }
+    visitedKeys.add(nextKey);
+    chainTokens.push(nextToken);
+    latestToken = nextToken;
+    markKeyRevoked(
+      state,
+      nextKey,
+      Date.now(),
+      resolveRevokedTtlMs(maxExpiresAt, Date.now())
+    );
+    cursorKey = nextKey;
   }
 
-  const baseRevokeTtlMs = resolveRevokedTtlMs(maxExpiresAt, now);
-  evictRefreshTokenCache(refreshToken, {
-    markRevoked: true,
-    ttlMs: baseRevokeTtlMs,
-  });
-  for (const successor of forwardTokens) {
-    evictRefreshTokenCache(successor, {
+  const finalRevokeTtlMs = resolveRevokedTtlMs(maxExpiresAt, Date.now());
+  for (const tokenInChain of chainTokens) {
+    evictRefreshTokenCache(tokenInChain, {
       markRevoked: true,
-      ttlMs: baseRevokeTtlMs,
+      ttlMs: finalRevokeTtlMs,
     });
   }
 
-  let tokenToRevoke = latestToken;
-  const pending = state.inFlight.get(tokenKey);
-  if (pending) {
-    const outcome = await pending.catch(() => null);
-    if (outcome?.ok) {
-      const successorTtlMs = resolveRevokedTtlMs(
-        outcome.credentials.accessTokenExpiresAt,
-        Date.now()
-      );
-      state.rotations.delete(tokenKey);
-      evictRefreshTokenCache(outcome.credentials.refreshToken, {
-        markRevoked: true,
-        ttlMs: successorTtlMs,
-      });
-      tokenToRevoke = outcome.credentials.refreshToken;
-    } else if (outcome && !outcome.ok && outcome.rotatedRefreshToken) {
-      state.rotations.delete(tokenKey);
-      evictRefreshTokenCache(outcome.rotatedRefreshToken, {
-        markRevoked: true,
-        ttlMs: baseRevokeTtlMs,
-      });
-      tokenToRevoke = outcome.rotatedRefreshToken;
-    }
-  }
+  const tokenToRevoke = latestToken;
 
   const resolved = resolveConfig(config);
   await sendRevocationRequest(tokenToRevoke, resolved);

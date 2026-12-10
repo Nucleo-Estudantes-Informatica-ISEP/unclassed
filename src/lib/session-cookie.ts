@@ -3,6 +3,7 @@ import { decode, encode, type JWT } from "next-auth/jwt";
 
 import {
   isRefreshTokenRevoked,
+  isSupersededRefreshToken,
   needsProviderTokenRefresh,
   refreshProviderToken,
 } from "@/lib/auth-refresh";
@@ -231,9 +232,11 @@ export async function syncSessionCookieInProxy(
     return null;
   }
 
-  const refreshed = alreadyInvalid
-    ? { ...token, error: "RefreshAccessTokenError" as const }
-    : await refreshProviderToken(token);
+  const superseded = !alreadyInvalid && isSupersededRefreshToken(token.refreshToken);
+  const refreshed =
+    alreadyInvalid || superseded
+      ? { ...token, error: "RefreshAccessTokenError" as const }
+      : await refreshProviderToken(token);
 
   const baseCookieOptions = {
     httpOnly: true as const,
@@ -244,6 +247,11 @@ export async function syncSessionCookieInProxy(
 
   if (refreshed.error) {
     rewriteRequestCookieHeader(requestHeaders, baseName, []);
+    // A delayed request carrying an already-rotated predecessor fails closed
+    // without emitting Max-Age=0, so it cannot wipe the browser's newer cookie.
+    if (superseded) {
+      return null;
+    }
     return existing.names.map((name) => ({
       name,
       value: "",

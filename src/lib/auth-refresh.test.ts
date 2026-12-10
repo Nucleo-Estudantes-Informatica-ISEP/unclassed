@@ -659,6 +659,104 @@ describe("revokeProviderRefreshToken", () => {
     expect(revokedTokens).toEqual(["rt-4", "rt-3"]);
   });
 
+  test("awaits multi-hop in-flight refresh at the tail of a rotation chain during sign-out", async () => {
+    let releaseSecondRotation!: () => void;
+    const secondGate = new Promise<void>((resolve) => {
+      releaseSecondRotation = resolve;
+    });
+
+    const revokedTokens: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.endsWith("/oauth/v2/token")) {
+          const rt = (init?.body as URLSearchParams).get("refresh_token");
+          if (rt === "rt-1") {
+            return Response.json({
+              access_token: "at-2",
+              expires_in: 600,
+              refresh_token: "rt-2",
+            });
+          }
+          if (rt === "rt-2") {
+            await secondGate;
+            return Response.json({
+              access_token: "at-3",
+              expires_in: 600,
+              refresh_token: "rt-3",
+            });
+          }
+        }
+        if (url.endsWith("/oidc/v1/userinfo")) {
+          return Response.json({ sub: "zitadel-sub-1", email_verified: true });
+        }
+        if (url.endsWith("/oauth/v2/revoke")) {
+          revokedTokens.push(
+            (init?.body as URLSearchParams).get("token") ?? ""
+          );
+          return new Response(null, { status: 200 });
+        }
+        return new Response(null, { status: 404 });
+      })
+    );
+
+    const first = await refreshProviderToken(makeToken(), BASE_CONFIG);
+    expect(first.refreshToken).toBe("rt-2");
+
+    const secondInFlight = refreshProviderToken(
+      makeToken({ refreshToken: "rt-2" }),
+      BASE_CONFIG
+    );
+    const signOutPromise = revokeProviderRefreshToken("rt-1", BASE_CONFIG);
+    releaseSecondRotation();
+
+    const [second] = await Promise.all([secondInFlight, signOutPromise]);
+    expect(second.error).toBe("RefreshAccessTokenError");
+    expect(isRefreshTokenRevoked("rt-1")).toBe(true);
+    expect(isRefreshTokenRevoked("rt-2")).toBe(true);
+    expect(isRefreshTokenRevoked("rt-3")).toBe(true);
+    expect(revokedTokens).toEqual(["rt-3", "rt-1"]);
+  });
+
+  test("rejects known spent predecessors locally after grace window expiry and trims provider config", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-09T12:00:00Z"));
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json({
+          access_token: "at-2",
+          expires_in: 600,
+          refresh_token: "rt-2",
+        })
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          sub: "zitadel-sub-1",
+          email_verified: true,
+          [ROLE_CLAIM]: { admin: {} },
+        })
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const refreshed = await refreshProviderToken(makeToken(), {
+      issuer: "  https://auth.example.test/  ",
+      clientId: "  client-id  ",
+      clientSecret: "  client-secret  ",
+      roleClaim: `  ${ROLE_CLAIM}  `,
+    });
+    expect(refreshed.error).toBeUndefined();
+    expect(refreshed.role).toBe("ADMIN");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // After the 15s grace cache expires, submitting rt-1 must fail locally without hitting ZITADEL.
+    vi.advanceTimersByTime(REFRESH_GRACE_MS + 1_000);
+    const staleAttempt = await refreshProviderToken(makeToken(), BASE_CONFIG);
+    expect(staleAttempt.error).toBe("RefreshAccessTokenError");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   test("reports non-OK HTTP responses from revocation endpoint via onError without throwing", async () => {
     const onError = vi.fn();
     vi.stubGlobal(
