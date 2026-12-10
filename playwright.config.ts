@@ -2,7 +2,8 @@ import { defineConfig, devices } from "@playwright/test";
 
 const baseURL = process.env.PLAYWRIGHT_BASE_URL ?? "http://localhost:3000";
 const appPort = new URL(baseURL).port || "3000";
-const issuer = process.env.AUTH_ISSUER_URL ?? "http://127.0.0.1:3418";
+const issuer =
+  process.env.PLAYWRIGHT_OIDC_ISSUER_URL ?? "http://127.0.0.1:3418";
 process.env.AUTH_ISSUER_URL = issuer;
 process.env.AUTH_ROLE_CLAIM ??= "urn:zitadel:iam:org:project:e2e-global:roles";
 

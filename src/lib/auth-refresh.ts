@@ -13,7 +13,8 @@ export const REFRESH_TIMEOUT_MS = 5_000;
 
 const MAX_CACHED_REFRESHES = 500;
 const MAX_REVOKED_TOKENS = 2_000;
-const REVOKED_TOKEN_TTL_MS = 15 * 60_000;
+const MIN_REVOKED_TOKEN_TTL_MS = 15 * 60_000;
+const MAX_REVOKED_TOKEN_TTL_MS = 24 * 60 * 60_000;
 const REVOKE_TIMEOUT_MS = 3_000;
 
 export type RefreshProviderConfig = {
@@ -23,6 +24,7 @@ export type RefreshProviderConfig = {
   roleClaim?: string;
   debug?: boolean;
   timeoutMs?: number;
+  accessTokenExpiresAt?: number;
   onError?: (error: unknown) => void;
 };
 
@@ -48,7 +50,7 @@ type RefreshedCredentials = {
 
 type RefreshOutcome =
   | { ok: true; credentials: RefreshedCredentials }
-  | { ok: false };
+  | { ok: false; rotatedRefreshToken?: string };
 
 type CachedRefresh = {
   credentials: RefreshedCredentials;
@@ -184,12 +186,30 @@ function isKeyRevoked(
   return true;
 }
 
+function resolveRevokedTtlMs(
+  accessTokenExpiresAt: number | undefined,
+  now: number
+) {
+  const remainingMs =
+    typeof accessTokenExpiresAt === "number" &&
+    Number.isFinite(accessTokenExpiresAt)
+      ? Math.max(0, accessTokenExpiresAt - now)
+      : 0;
+  return Math.min(
+    MAX_REVOKED_TOKEN_TTL_MS,
+    Math.max(MIN_REVOKED_TOKEN_TTL_MS, remainingMs)
+  );
+}
+
 function markKeyRevoked(
   state: RefreshCoordinatorState,
   key: string,
-  now = Date.now()
+  now = Date.now(),
+  ttlMs = MIN_REVOKED_TOKEN_TTL_MS
 ) {
-  state.revokedTokens.set(key, now + REVOKED_TOKEN_TTL_MS);
+  const nextExpiry = now + ttlMs;
+  const existingExpiry = state.revokedTokens.get(key) ?? 0;
+  state.revokedTokens.set(key, Math.max(existingExpiry, nextExpiry));
   pruneRevokedTokens(state, now);
 }
 
@@ -310,6 +330,8 @@ async function executeProviderRefresh(
     return { ok: false };
   }
 
+  let rotatedRefreshToken: string | undefined;
+
   try {
     const response = await fetch(`${issuer}/oauth/v2/token`, {
       method: "POST",
@@ -343,6 +365,14 @@ async function executeProviderRefresh(
       );
     }
 
+    if (
+      typeof refreshed.refresh_token === "string" &&
+      refreshed.refresh_token.length > 0 &&
+      refreshed.refresh_token !== refreshToken
+    ) {
+      rotatedRefreshToken = refreshed.refresh_token;
+    }
+
     // Re-read userinfo with the newly issued provider token instead of carrying
     // the Auth.js JWT's cached authorization forward. This makes role changes
     // and email-verification revocations effective no later than the provider
@@ -366,11 +396,7 @@ async function executeProviderRefresh(
     }
 
     const authNeiRoles = getAuthNeiRoles(userInfo, roleClaim);
-    const rotatedRefreshToken =
-      typeof refreshed.refresh_token === "string" &&
-      refreshed.refresh_token.length > 0
-        ? refreshed.refresh_token
-        : refreshToken;
+    const nextRefreshToken = rotatedRefreshToken ?? refreshToken;
     const rotatedIdToken =
       typeof refreshed.id_token === "string" && refreshed.id_token.length > 0
         ? refreshed.id_token
@@ -389,7 +415,7 @@ async function executeProviderRefresh(
         accessToken: refreshed.access_token,
         accessTokenExpiresAt,
         accessTokenRefreshAt,
-        refreshToken: rotatedRefreshToken,
+        refreshToken: nextRefreshToken,
         idToken: rotatedIdToken,
         authNeiRoles,
         role: isAdmin({ authNeiRoles }) ? "ADMIN" : "USER",
@@ -402,7 +428,7 @@ async function executeProviderRefresh(
     } else if (debug) {
       console.warn("[auth][refresh] Failed to refresh ZITADEL session");
     }
-    return { ok: false };
+    return { ok: false, rotatedRefreshToken };
   }
 }
 
@@ -509,7 +535,7 @@ export async function refreshProviderToken(
 
 export function evictRefreshTokenCache(
   refreshToken?: string | null,
-  options?: { markRevoked?: boolean }
+  options?: { markRevoked?: boolean; ttlMs?: number }
 ) {
   if (!refreshToken) return;
   const state = getCoordinatorState();
@@ -520,7 +546,7 @@ export function evictRefreshTokenCache(
   while (key && !visited.has(key)) {
     visited.add(key);
     if (options?.markRevoked) {
-      markKeyRevoked(state, key, now);
+      markKeyRevoked(state, key, now, options.ttlMs);
     }
     state.recentSuccess.delete(key);
     const previous = state.replacedFrom.get(key);
@@ -578,24 +604,51 @@ export async function revokeProviderRefreshToken(
   }
 
   const state = getCoordinatorState();
+  const now = Date.now();
   const tokenKey = hashRefreshToken(refreshToken);
-  const cachedSuccessor = state.recentSuccess.get(tokenKey)?.credentials.refreshToken;
-  evictRefreshTokenCache(refreshToken, { markRevoked: true });
+  const cachedEntry = state.recentSuccess.get(tokenKey);
+  const cachedSuccessor = cachedEntry?.credentials.refreshToken;
+  const baseRevokeTtlMs = resolveRevokedTtlMs(
+    Math.max(
+      config?.accessTokenExpiresAt ?? 0,
+      cachedEntry?.credentials.accessTokenExpiresAt ?? 0
+    ),
+    now
+  );
+  evictRefreshTokenCache(refreshToken, {
+    markRevoked: true,
+    ttlMs: baseRevokeTtlMs,
+  });
 
   // Coordinate with any in-flight or recently completed rotation for the same
-  // token so sign-out cannot be overtaken and always revokes the active successor.
+  // token so sign-out cannot be overtaken and always revokes the active successor,
+  // even if userinfo failed after the token endpoint already rotated the token.
   let tokenToRevoke = cachedSuccessor ?? refreshToken;
   if (cachedSuccessor) {
-    evictRefreshTokenCache(cachedSuccessor, { markRevoked: true });
+    evictRefreshTokenCache(cachedSuccessor, {
+      markRevoked: true,
+      ttlMs: baseRevokeTtlMs,
+    });
   }
   const pending = state.inFlight.get(tokenKey);
   if (pending) {
     const outcome = await pending.catch(() => null);
     if (outcome?.ok) {
+      const successorTtlMs = resolveRevokedTtlMs(
+        outcome.credentials.accessTokenExpiresAt,
+        Date.now()
+      );
       evictRefreshTokenCache(outcome.credentials.refreshToken, {
         markRevoked: true,
+        ttlMs: successorTtlMs,
       });
       tokenToRevoke = outcome.credentials.refreshToken;
+    } else if (outcome && !outcome.ok && outcome.rotatedRefreshToken) {
+      evictRefreshTokenCache(outcome.rotatedRefreshToken, {
+        markRevoked: true,
+        ttlMs: baseRevokeTtlMs,
+      });
+      tokenToRevoke = outcome.rotatedRefreshToken;
     }
   }
 

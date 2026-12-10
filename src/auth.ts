@@ -81,6 +81,7 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
           clientId: env.AUTH_CLIENT_ID,
           clientSecret: env.AUTH_CLIENT_SECRET,
           debug: authDebugEnabled,
+          accessTokenExpiresAt: message.token.accessTokenExpiresAt,
           onError: (error) => {
             if (authDebugEnabled) {
               logger.error(

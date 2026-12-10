@@ -521,6 +521,67 @@ describe("revokeProviderRefreshToken", () => {
     expect(revokedTokens).toEqual(["rt-2", "rt-1"]);
   });
 
+  test("revokes rotated successor on concurrent sign-out even when userinfo rejects the refresh", async () => {
+    let releaseTokenResponse!: () => void;
+    const tokenGate = new Promise<void>((resolve) => {
+      releaseTokenResponse = resolve;
+    });
+
+    const revokedTokens: string[] = [];
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/oauth/v2/token")) {
+        await tokenGate;
+        return Response.json({
+          access_token: "at-2",
+          expires_in: 300,
+          refresh_token: "rt-2",
+        });
+      }
+      if (url.endsWith("/oidc/v1/userinfo")) {
+        return new Response(null, { status: 500 });
+      }
+      if (url.endsWith("/oauth/v2/revoke")) {
+        revokedTokens.push(
+          (init?.body as URLSearchParams).get("token") ?? ""
+        );
+        return new Response(null, { status: 200 });
+      }
+      return new Response(null, { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const refreshPromise = refreshProviderToken(makeToken(), BASE_CONFIG);
+    const signOutPromise = revokeProviderRefreshToken("rt-1", BASE_CONFIG);
+    releaseTokenResponse();
+
+    const [refreshed] = await Promise.all([refreshPromise, signOutPromise]);
+    expect(refreshed.error).toBe("RefreshAccessTokenError");
+    expect(isRefreshTokenRevoked("rt-1")).toBe(true);
+    expect(isRefreshTokenRevoked("rt-2")).toBe(true);
+    expect(revokedTokens).toEqual(["rt-2", "rt-1"]);
+  });
+
+  test("keeps in-process revocation markers alive through the signed-out access token expiry", async () => {
+    vi.useFakeTimers();
+    const start = Date.parse("2026-12-09T12:00:00Z");
+    vi.setSystemTime(start);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce(new Response(null, { status: 200 }))
+    );
+
+    await revokeProviderRefreshToken("rt-long-lived", {
+      ...BASE_CONFIG,
+      accessTokenExpiresAt: start + 60 * 60_000,
+    });
+
+    vi.advanceTimersByTime(45 * 60_000);
+    expect(isRefreshTokenRevoked("rt-long-lived")).toBe(true);
+
+    vi.advanceTimersByTime(20 * 60_000);
+    expect(isRefreshTokenRevoked("rt-long-lived")).toBe(false);
+  });
+
   test("reports non-OK HTTP responses from revocation endpoint via onError without throwing", async () => {
     const onError = vi.fn();
     vi.stubGlobal(
