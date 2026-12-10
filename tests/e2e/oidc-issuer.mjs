@@ -2,6 +2,9 @@ import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 
 const issuer = new URL(process.env.AUTH_ISSUER_URL);
+const postLogoutRedirectUri =
+  process.env.AUTH_POST_LOGOUT_REDIRECT_URI ||
+  new URL("/", process.env.PLAYWRIGHT_BASE_URL ?? "http://localhost:3000").href;
 const roleClaim =
   process.env.AUTH_ROLE_CLAIM || "urn:zitadel:iam:org:project:e2e-global:roles";
 function formUrlEncode(value) {
@@ -78,10 +81,15 @@ createServer(async (request, response) => {
 
   if (pathname === "/oidc/v1/end_session") {
     const redirectUri = url.searchParams.get("post_logout_redirect_uri");
-    if (redirectUri) {
-      response.writeHead(302, { location: redirectUri });
+    if (redirectUri === postLogoutRedirectUri) {
+      response.writeHead(302, { location: postLogoutRedirectUri });
       response.end();
       return;
+    }
+    if (redirectUri !== null) {
+      return sendJson(response, 400, {
+        error: "invalid_post_logout_redirect_uri",
+      });
     }
     response.writeHead(200, { "content-type": "text/plain" });
     response.end("Logged out");

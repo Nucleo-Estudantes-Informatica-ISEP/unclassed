@@ -292,6 +292,24 @@ test.describe("AuthNEI session renewal and revocation", () => {
     }
   });
 
+  test("the OIDC fixture rejects an unregistered post-logout return", async ({
+    baseURL,
+    request,
+  }) => {
+    const response = await request.get(`${ISSUER_URL}/oidc/v1/end_session`, {
+      params: {
+        post_logout_redirect_uri: new URL(
+          "/unregistered-logout-return",
+          baseURL
+        ).href,
+      },
+      maxRedirects: 0,
+    });
+
+    expect(response.status()).toBe(400);
+    expect(response.headers()).not.toHaveProperty("location");
+  });
+
   test("revokes provider refresh token on sign-out and sends refreshed id_token_hint on shared logout", async ({
     browser,
     baseURL,
