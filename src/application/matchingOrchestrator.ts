@@ -12,6 +12,7 @@ import {
   PARTITION_LOCK_STALE_MS,
   unlockPartition,
 } from "@/services/partitionLock";
+import { isUniqueConstraintError } from "@/services/swapRequestConflicts";
 import * as bundleSwapRequestRepo from "@/application/repositories/bundleSwapRequestRepository";
 import * as classRepo from "@/application/repositories/classRepository";
 import * as graphPartitionRepo from "@/application/repositories/graphPartitionRepository";
@@ -205,8 +206,31 @@ export function assembleCycleMatch(
 export class MatchingOrchestrator {
   private readonly PROCESSING_TIMEOUT = 30000; // 30 seconds
   private readonly DIRECT_MATCH_TIMEOUT = 5000; // 5 seconds
+  private readonly IMMEDIATE_LOCK_RETRY_DELAYS_MS = [50, 100, 200, 400, 800];
 
   // ===== IMMEDIATE PROCESSING (<5 seconds) =====
+
+  private async acquireImmediatePartitionLock(
+    partitionId: string,
+    processId: string,
+    context: ProcessingContext
+  ): Promise<boolean> {
+    if (await lockPartition(partitionId, processId)) {
+      return true;
+    }
+
+    for (const delayMs of this.IMMEDIATE_LOCK_RETRY_DELAYS_MS) {
+      if (Date.now() - context.startTime + delayMs >= context.timeLimit) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      if (await lockPartition(partitionId, processId)) {
+        return true;
+      }
+    }
+
+    return false;
+  }
 
   /**
    * Process immediate direct matches when new request arrives
@@ -224,10 +248,11 @@ export class MatchingOrchestrator {
       try {
         logger.info("Starting immediate processing for request");
 
-        // Acquire partition lock for immediate processing to prevent race conditions
-        const lockAcquired = await lockPartition(
+        // Retry briefly so concurrent immediate passes on the same partition do not drop a match.
+        const lockAcquired = await this.acquireImmediatePartitionLock(
           context.partition.id,
-          context.processId
+          context.processId,
+          context
         );
         if (!lockAcquired) {
           logger.info(
@@ -265,7 +290,9 @@ export class MatchingOrchestrator {
     requestId: string,
     context: ProcessingContext
   ): Promise<MatchResult[]> {
-    const request = await this.getRequestDetails(requestId);
+    const request = await this.getRequestDetails(requestId, {
+      activeOnly: true,
+    });
     if (!request) return [];
 
     // Find compatible requests in the same partition
@@ -668,15 +695,23 @@ export class MatchingOrchestrator {
     });
 
     if (!partition) {
-      partition = await graphPartitionRepo.create({
-        data: {
-          partitionKey,
-          ticketType,
-          subjectId,
-          year,
-          activeRequests: 0,
-        },
-      });
+      try {
+        partition = await graphPartitionRepo.create({
+          data: {
+            partitionKey,
+            ticketType,
+            subjectId,
+            year,
+            activeRequests: 0,
+          },
+        });
+      } catch (error) {
+        if (!isUniqueConstraintError(error)) throw error;
+        partition = await graphPartitionRepo.findUnique({
+          where: { partitionKey },
+        });
+        if (!partition) throw error;
+      }
     }
 
     return partition;
@@ -717,7 +752,8 @@ export class MatchingOrchestrator {
   // ===== UTILITY METHODS =====
 
   private async getRequestDetails(
-    requestId: string
+    requestId: string,
+    { activeOnly = false }: { activeOnly?: boolean } = {}
   ): Promise<MatchingRequest | null> {
     // Try single swap request first
     const singleRequest = await singleSwapRequestRepo.findUnique({
@@ -726,6 +762,7 @@ export class MatchingOrchestrator {
     });
 
     if (singleRequest) {
+      if (activeOnly && singleRequest.status !== "ACTIVE") return null;
       return toMatchingRequest(
         singleRequest as unknown as SingleSwapRequestRecord
       );
@@ -737,6 +774,7 @@ export class MatchingOrchestrator {
     });
 
     if (bundleRequest) {
+      if (activeOnly && bundleRequest.status !== "ACTIVE") return null;
       return toMatchingRequest(
         bundleRequest as unknown as BundleSwapRequestRecord
       );
