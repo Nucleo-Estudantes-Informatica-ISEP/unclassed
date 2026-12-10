@@ -291,7 +291,7 @@ export class MatchingOrchestrator {
     context: ProcessingContext
   ): Promise<MatchResult[]> {
     const request = await this.getRequestDetails(requestId, {
-      activeOnly: true,
+      eligibleOnly: true,
     });
     if (!request) return [];
 
@@ -751,9 +751,19 @@ export class MatchingOrchestrator {
 
   // ===== UTILITY METHODS =====
 
+  private isEligibleForImmediateMatching(request: {
+    status: string;
+    provisionalUntil?: Date | null;
+  }): boolean {
+    return (
+      request.status === "ACTIVE" ||
+      (request.status === "MATCHED" && request.provisionalUntil != null)
+    );
+  }
+
   private async getRequestDetails(
     requestId: string,
-    { activeOnly = false }: { activeOnly?: boolean } = {}
+    { eligibleOnly = false }: { eligibleOnly?: boolean } = {}
   ): Promise<MatchingRequest | null> {
     // Try single swap request first
     const singleRequest = await singleSwapRequestRepo.findUnique({
@@ -762,7 +772,9 @@ export class MatchingOrchestrator {
     });
 
     if (singleRequest) {
-      if (activeOnly && singleRequest.status !== "ACTIVE") return null;
+      if (eligibleOnly && !this.isEligibleForImmediateMatching(singleRequest)) {
+        return null;
+      }
       return toMatchingRequest(
         singleRequest as unknown as SingleSwapRequestRecord
       );
@@ -774,7 +786,9 @@ export class MatchingOrchestrator {
     });
 
     if (bundleRequest) {
-      if (activeOnly && bundleRequest.status !== "ACTIVE") return null;
+      if (eligibleOnly && !this.isEligibleForImmediateMatching(bundleRequest)) {
+        return null;
+      }
       return toMatchingRequest(
         bundleRequest as unknown as BundleSwapRequestRecord
       );

@@ -383,7 +383,7 @@ test("processImmediateMatches retries brief partition lock contention and unlock
   ]);
 });
 
-test("processImmediateMatches skips matching when the request is already matched on retry", async () => {
+test("processImmediateMatches skips matching when the request is already permanently matched on retry", async () => {
   vi.useFakeTimers();
   const createdAt = new Date("2026-09-01T12:00:00.000Z");
 
@@ -399,6 +399,7 @@ test("processImmediateMatches skips matching when the request is already matched
       subjectId: "subject-1",
       graphPartition: "subject-subject-1",
       status: "ACTIVE",
+      provisionalUntil: null,
     } as never)
     .mockResolvedValueOnce({
       id: "single-b",
@@ -411,6 +412,7 @@ test("processImmediateMatches skips matching when the request is already matched
       subjectId: "subject-1",
       graphPartition: "subject-subject-1",
       status: "MATCHED",
+      provisionalUntil: null,
     } as never);
   vi.spyOn(subjectRepo, "findById").mockResolvedValue({
     id: "subject-1",
@@ -514,4 +516,115 @@ test("updateRequestPartition recovers from a concurrent partition creation race"
   await orchestrator.updateRequestPartition("single-a", "single");
 
   assert.equal(updateRequestSpy.mock.calls.length, 1);
+});
+
+test("processImmediateMatches still upgrades a provisionally matched request", async () => {
+  const createdAt = new Date("2026-09-01T12:00:00.000Z");
+  const provisionalUntil = new Date("2026-09-01T18:00:00.000Z");
+  const provisionalRequest = {
+    id: "single-a",
+    userId: "user-a",
+    currentClassId: "class-a",
+    preferredClassIds: ["class-b", "class-c"],
+    preferenceOrderMatters: true,
+    priority: 1,
+    createdAt,
+    subjectId: "subject-1",
+    graphPartition: "subject-subject-1",
+    status: "MATCHED",
+    provisionalUntil,
+  };
+  const betterPeer = {
+    id: "single-b",
+    userId: "user-b",
+    currentClassId: "class-b",
+    preferredClassIds: ["class-a"],
+    preferenceOrderMatters: true,
+    priority: 1,
+    createdAt,
+    subjectId: "subject-1",
+    graphPartition: "subject-subject-1",
+    status: "ACTIVE",
+    provisionalUntil: null,
+  };
+  const existingProvisionalMatch = {
+    id: "match-provisional",
+    status: "PROPOSED",
+    isProvisional: true,
+    provisionalUntil,
+    satisfactionScore: 0.75,
+    participants: [
+      {
+        userId: "user-a",
+        fromClass: "class-a",
+        toClass: "class-c",
+        requestId: "single-a",
+        requestType: "single",
+        satisfactionScore: 0.5,
+      },
+      {
+        userId: "user-c",
+        fromClass: "class-c",
+        toClass: "class-a",
+        requestId: "single-c",
+        requestType: "single",
+        satisfactionScore: 1,
+      },
+    ],
+    singleSwapRequestIds: ["single-a", "single-c"],
+    bundleSwapRequestIds: [],
+  };
+
+  vi.spyOn(singleSwapRequestRepo, "findUnique").mockResolvedValue(
+    provisionalRequest as never
+  );
+  vi.spyOn(subjectRepo, "findById").mockResolvedValue({
+    id: "subject-1",
+    year: 1,
+  } as never);
+  vi.spyOn(graphPartitionRepo, "findUnique").mockResolvedValue(makePartition());
+  vi.spyOn(partitionLock, "lockPartition").mockResolvedValue(true);
+  vi.spyOn(partitionLock, "unlockPartition").mockResolvedValue(undefined);
+  vi.spyOn(singleSwapRequestRepo, "findMany")
+    .mockResolvedValueOnce([betterPeer] as never)
+    .mockResolvedValueOnce([
+      { id: "single-a", status: "ACTIVE", provisionalMatchId: null },
+      { id: "single-b", status: "ACTIVE", provisionalMatchId: null },
+    ] as never)
+    .mockResolvedValueOnce([{ subject: { name: "Algorithms" } }] as never);
+  vi.spyOn(matchRepo, "findMany")
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce([existingProvisionalMatch] as never);
+  const upgradeMatchSpy = vi
+    .spyOn(matchRepo, "update")
+    .mockResolvedValue({ ...existingProvisionalMatch, status: "UPGRADED" } as never);
+  const reactivateSpy = vi
+    .spyOn(singleSwapRequestRepo, "updateMany")
+    .mockResolvedValue({ count: 2 } as never);
+  vi.spyOn(txRepo, "executeInTransaction").mockImplementation(async (fn) =>
+    fn({} as never)
+  );
+  const createMatchSpy = vi
+    .spyOn(matchRepo, "create")
+    .mockResolvedValue({ id: "match-upgraded" } as never);
+  vi.spyOn(userRepo, "findMany").mockResolvedValue([] as never);
+  vi.spyOn(classRepo, "findManyByIds").mockResolvedValue([
+    { id: "class-a", name: "1DA" },
+    { id: "class-b", name: "1DB" },
+  ] as never);
+  vi.spyOn(singleSwapRequestRepo, "count").mockResolvedValue(1);
+  vi.spyOn(bundleSwapRequestRepo, "count").mockResolvedValue(0);
+  vi.spyOn(graphPartitionRepo, "update").mockResolvedValue(
+    makePartition({ activeRequests: 1 })
+  );
+
+  const orchestrator = new MatchingOrchestrator();
+  const matches = await orchestrator.processImmediateMatches("single-a");
+
+  assert.equal(matches.length, 1);
+  assert.equal(matches[0].isProvisional, false);
+  assert.deepEqual(matches[0].singleSwapRequestIds, ["single-a", "single-b"]);
+  assert.equal(upgradeMatchSpy.mock.calls.length, 1);
+  assert.equal(reactivateSpy.mock.calls.length, 2);
+  assert.equal(createMatchSpy.mock.calls.length, 1);
 });
