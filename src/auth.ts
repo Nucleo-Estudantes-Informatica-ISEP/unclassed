@@ -5,7 +5,10 @@ import Zitadel from "next-auth/providers/zitadel";
 import { getMissingAuthEnvVars, isAuthConfigured } from "@/lib/auth-config";
 import { getAuthNeiRoles, isAdmin } from "@/lib/auth-nei-roles";
 import {
+  buildAuthScopes,
+  checkAuthNeiSession,
   computeAccessTokenRefreshAt,
+  extractAuthNeiSessionId,
   isRefreshTokenRevoked,
   needsProviderTokenRefresh,
   parseEmailVerifiedClaim,
@@ -50,7 +53,7 @@ const providers = authConfigured
           issuer: env.AUTH_ISSUER_URL,
           clientId: env.AUTH_CLIENT_ID,
           clientSecret: env.AUTH_CLIENT_SECRET,
-          authorization: { params: { scope: env.AUTH_SCOPES } },
+          authorization: { params: { scope: buildAuthScopes(env.AUTH_SCOPES) } },
         }),
         idToken: false,
       },
@@ -154,6 +157,10 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
             ? computeAccessTokenRefreshAt(issuedAt, accessTokenExpiresAt)
             : undefined;
         token.refreshToken = account.refresh_token;
+        token.authNeiSessionId = extractAuthNeiSessionId(
+          profile as Record<string, unknown> | undefined,
+          account.id_token
+        );
         token.error = undefined;
       }
 
@@ -195,6 +202,7 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
         return null;
       }
 
+      let activeToken = token;
       if (needsProviderTokenRefresh(token)) {
         const refreshed = await refreshProviderToken(token, {
           issuer: env.AUTH_ISSUER_URL,
@@ -211,10 +219,22 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
             }
           },
         });
-        return refreshed.error ? null : refreshed;
+        if (refreshed.error) {
+          return null;
+        }
+        activeToken = refreshed;
       }
 
-      return token;
+      const sessionStatus = await checkAuthNeiSession(
+        activeToken.authNeiSessionId,
+        activeToken.accessToken,
+        { issuer: env.AUTH_ISSUER_URL }
+      );
+      if (sessionStatus !== "active") {
+        return null;
+      }
+
+      return activeToken;
     },
     async session({ session, token }) {
       if (authDebugEnabled) {

@@ -71,7 +71,48 @@ type RefreshCoordinatorState = {
   rotations: Map<string, TrackedRotation>;
   replacedFrom: Map<string, { prevKey: string; trackedUntil: number }>;
   revokedTokens: Map<string, number>;
+  sessionChecks: Map<string, Promise<AuthNeiSessionStatus>>;
 };
+
+export type AuthNeiSessionStatus = "active" | "ended" | "unavailable";
+
+export const ZITADEL_AUDIENCE_SCOPE =
+  "urn:zitadel:iam:org:project:id:zitadel:aud";
+const DEFAULT_AUTH_SCOPES = "openid email profile offline_access";
+
+export function buildAuthScopes(rawScopes?: string): string {
+  const base = rawScopes?.trim() ? rawScopes : DEFAULT_AUTH_SCOPES;
+  return Array.from(
+    new Set([...base.split(/\s+/).filter(Boolean), ZITADEL_AUDIENCE_SCOPE])
+  ).join(" ");
+}
+
+function extractSidFromJwt(jwt: string | undefined): string | undefined {
+  if (!jwt) return undefined;
+  const parts = jwt.split(".");
+  if (parts.length < 2) return undefined;
+  try {
+    const payload = JSON.parse(
+      Buffer.from(parts[1], "base64url").toString("utf8")
+    ) as Record<string, unknown>;
+    return typeof payload.sid === "string" && payload.sid.trim()
+      ? payload.sid.trim()
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function extractAuthNeiSessionId(
+  profile?: Record<string, unknown>,
+  idToken?: string
+): string | undefined {
+  const fromProfile =
+    typeof profile?.sid === "string" && profile.sid.trim()
+      ? profile.sid.trim()
+      : undefined;
+  return fromProfile ?? extractSidFromJwt(idToken);
+}
 
 // Next.js can load proxy, App Router renders, and Auth.js routes in separate
 // bundles within the same Node.js process. Sharing coordinator state on
@@ -89,6 +130,7 @@ function getCoordinatorState(): RefreshCoordinatorState {
       rotations: new Map(),
       replacedFrom: new Map(),
       revokedTokens: new Map(),
+      sessionChecks: new Map(),
     };
   }
   return globalRefreshState.unclassedAuthRefreshState;
@@ -799,6 +841,59 @@ export async function revokeProviderRefreshToken(
   }
 }
 
+export async function checkAuthNeiSession(
+  sessionId: string | undefined,
+  accessToken: string | undefined,
+  config?: { issuer?: string; timeoutMs?: number }
+): Promise<AuthNeiSessionStatus> {
+  if (!sessionId || !accessToken) return "ended";
+  const issuer = trimOptional(
+    config?.issuer ?? process.env.AUTH_ISSUER_URL
+  )?.replace(/\/+$/, "");
+  if (!issuer) return "unavailable";
+
+  const state = getCoordinatorState();
+  const key = `${sessionId}:${accessToken}`;
+  const inFlight = state.sessionChecks.get(key);
+  if (inFlight) return inFlight;
+
+  const timeoutMs = config?.timeoutMs ?? REFRESH_TIMEOUT_MS;
+  const request = (async (): Promise<AuthNeiSessionStatus> => {
+    try {
+      const response = await fetch(
+        `${issuer}/v2/sessions/${encodeURIComponent(sessionId)}`,
+        {
+          cache: "no-store",
+          redirect: "error",
+          signal: AbortSignal.timeout(timeoutMs),
+          headers: { Authorization: `Bearer ${accessToken}` },
+        }
+      );
+      if (response.status === 401 || response.status === 404) return "ended";
+      if (!response.ok) return "unavailable";
+
+      const payload = (await response.json()) as {
+        session?: { id?: string; expirationDate?: string };
+      };
+      if (payload.session?.id !== sessionId) return "ended";
+      if (
+        payload.session.expirationDate &&
+        Date.parse(payload.session.expirationDate) <= Date.now()
+      ) {
+        return "ended";
+      }
+      return "active";
+    } catch {
+      return "unavailable";
+    }
+  })().finally(() => {
+    state.sessionChecks.delete(key);
+  });
+
+  state.sessionChecks.set(key, request);
+  return request;
+}
+
 export function resetRefreshStateForTests() {
   const state = getCoordinatorState();
   state.inFlight.clear();
@@ -806,4 +901,5 @@ export function resetRefreshStateForTests() {
   state.rotations.clear();
   state.replacedFrom.clear();
   state.revokedTokens.clear();
+  state.sessionChecks.clear();
 }

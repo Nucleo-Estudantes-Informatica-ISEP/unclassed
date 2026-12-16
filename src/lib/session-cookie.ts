@@ -2,6 +2,7 @@ import type { NextRequest } from "next/server";
 import { decode, encode, type JWT } from "next-auth/jwt";
 
 import {
+  checkAuthNeiSession,
   isRefreshTokenRevoked,
   isSupersededRefreshToken,
   needsProviderTokenRefresh,
@@ -310,15 +311,14 @@ export async function syncSessionCookieInProxy(
 
   const alreadyInvalid =
     Boolean(token.error) || isRefreshTokenRevoked(token.refreshToken);
-  if (!alreadyInvalid && !needsProviderTokenRefresh(token)) {
-    return null;
-  }
-
+  const needsRefresh = !alreadyInvalid && needsProviderTokenRefresh(token);
   const superseded = !alreadyInvalid && isSupersededRefreshToken(token.refreshToken);
   const refreshed =
     alreadyInvalid || superseded
       ? { ...token, error: "RefreshAccessTokenError" as const }
-      : await refreshProviderToken(token);
+      : needsRefresh
+        ? await refreshProviderToken(token)
+        : token;
 
   const baseCookieOptions = {
     httpOnly: true as const,
@@ -342,6 +342,26 @@ export async function syncSessionCookieInProxy(
       value: "",
       options: { ...baseCookieOptions, maxAge: 0 },
     }));
+  }
+
+  const sessionStatus = await checkAuthNeiSession(
+    refreshed.authNeiSessionId,
+    refreshed.accessToken
+  );
+  if (sessionStatus === "ended") {
+    rewriteRequestCookieHeader(requestHeaders, baseName, []);
+    return existing.names.map((name) => ({
+      name,
+      value: "",
+      options: { ...baseCookieOptions, maxAge: 0 },
+    }));
+  }
+
+  if (!needsRefresh) {
+    if (sessionStatus === "unavailable") {
+      rewriteRequestCookieHeader(requestHeaders, baseName, []);
+    }
+    return null;
   }
 
   const encoded = await encode({
@@ -369,6 +389,10 @@ export async function syncSessionCookieInProxy(
     })),
   ];
 
-  rewriteRequestCookieHeader(requestHeaders, baseName, nextChunks);
+  rewriteRequestCookieHeader(
+    requestHeaders,
+    baseName,
+    sessionStatus === "unavailable" ? [] : nextChunks
+  );
   return mutations;
 }

@@ -29,6 +29,7 @@ declare module "next-auth/jwt" {
     localUserId?: string;
     role?: "USER" | "ADMIN";
     authNeiRoles?: AuthNeiRole[];
+    authNeiSessionId?: string;
     zitadelSub?: string;
     error?: "RefreshAccessTokenError";
   }
