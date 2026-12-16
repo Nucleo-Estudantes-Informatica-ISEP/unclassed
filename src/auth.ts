@@ -10,8 +10,10 @@ import {
   computeAccessTokenRefreshAt,
   consumeRequestSessionVerified,
   extractAuthNeiSessionId,
+  hasRotatedRefreshToken,
   isRefreshTokenRevoked,
   isSupersededRefreshToken,
+  markSessionCheckEnded,
   markSessionCheckUnavailable,
   needsProviderTokenRefresh,
   parseEmailVerifiedClaim,
@@ -309,6 +311,9 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
         return null;
       }
       if (sessionStatus !== "active") {
+        if (sessionStatus === "ended" && !hasRotatedRefreshToken(activeToken.refreshToken)) {
+          markSessionCheckEnded();
+        }
         return null;
       }
 

@@ -68,6 +68,7 @@ type TrackedRotation = {
 
 type SessionUnavailableContext = {
   unavailable: boolean;
+  confirmedEnded: boolean;
   rotatedToken?: JWT;
 };
 
@@ -705,7 +706,7 @@ export async function refreshProviderToken(
               tokenKey,
               outcome.rotatedRefreshToken,
               undefined,
-              false,
+              outcome.transient === true,
               completedAt
             );
           }
@@ -965,13 +966,12 @@ export function consumeRequestSessionVerified(
 
 export async function runWithSessionUnavailableContext<T>(
   fn: () => Promise<T>
-): Promise<{ result: T; unavailable: boolean; rotatedToken?: JWT }> {
-  const ctx: SessionUnavailableContext = { unavailable: false };
+): Promise<{ result: T } & SessionUnavailableContext> {
+  const ctx: SessionUnavailableContext = { unavailable: false, confirmedEnded: false };
   const result = await getSessionUnavailableStorage().run(ctx, fn);
   return {
     result,
-    unavailable: ctx.unavailable,
-    rotatedToken: ctx.rotatedToken,
+    ...ctx,
   };
 }
 
@@ -982,6 +982,11 @@ export function markSessionCheckUnavailable(rotatedToken?: JWT) {
   if (rotatedToken) {
     ctx.rotatedToken = rotatedToken;
   }
+}
+
+export function markSessionCheckEnded() {
+  const ctx = getSessionUnavailableStorage().getStore();
+  if (ctx) ctx.confirmedEnded = true;
 }
 
 export async function checkAuthNeiSession(

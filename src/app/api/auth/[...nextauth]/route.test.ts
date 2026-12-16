@@ -5,6 +5,7 @@ import { afterEach, expect, test, vi } from "vitest";
 
 import { authorizeRequest } from "@/lib/apiAccess";
 import {
+  markSessionCheckEnded,
   markSessionCheckUnavailable,
   REFRESH_GRACE_MS,
   refreshProviderToken,
@@ -604,5 +605,17 @@ test.each([
     );
     expect(res.status).toBe(200);
     expect(res.headers.getSetCookie().join("; ")).not.toContain(cookieName);
+
+    vi.mocked(handlers[method]).mockImplementationOnce(async () => {
+      markSessionCheckEnded();
+      const ended = NextResponse.json(null);
+      ended.cookies.set(cookieName, "", { maxAge: 0, path: "/" });
+      return ended;
+    });
+    const ended = await route(new NextRequest("http://localhost:3000/api/auth/session", {
+      method,
+      headers: { cookie: `${cookieName}=${predecessorCookie}` },
+    }));
+    expect(ended.headers.getSetCookie().join("; ")).toContain("Max-Age=0");
   }
 );

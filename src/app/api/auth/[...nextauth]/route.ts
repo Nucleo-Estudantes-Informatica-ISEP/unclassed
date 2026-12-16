@@ -29,7 +29,7 @@ export const GET = defineHandler({
       return NextResponse.json(null, { headers: NO_STORE_HEADERS });
     }
 
-    const { result: response, unavailable, rotatedToken } =
+    const { result: response, unavailable, rotatedToken, confirmedEnded } =
       await runWithSessionUnavailableContext(() => handlers.GET(request));
     if (
       isSessionEndpoint &&
@@ -44,7 +44,7 @@ export const GET = defineHandler({
       if (unavailableResponse) {
         return unavailableResponse;
       }
-      if (await isRotatedSessionRequest(request)) {
+      if (!confirmedEnded && (await isRotatedSessionRequest(request))) {
         return stripSessionSetCookies(response);
       }
     }
@@ -58,7 +58,7 @@ export const POST = defineHandler({
     const isSessionEndpoint = request.nextUrl.pathname === "/api/auth/session";
     const supersededBefore =
       isSessionEndpoint && (await isSupersededSessionRequest(request));
-    const { result: response, unavailable, rotatedToken } =
+    const { result: response, unavailable, rotatedToken, confirmedEnded } =
       await runWithSessionUnavailableContext(() => handlers.POST(request));
     // Preserve Auth.js CSRF validation on POST /api/auth/session, and strip
     // deletion-only session-cookie Max-Age=0 wipes if the predecessor was
@@ -77,7 +77,7 @@ export const POST = defineHandler({
       if (unavailableResponse) {
         return unavailableResponse;
       }
-      if (supersededBefore || (await isRotatedSessionRequest(request))) {
+      if (supersededBefore || (!confirmedEnded && (await isRotatedSessionRequest(request)))) {
         return stripSessionSetCookies(response);
       }
     }

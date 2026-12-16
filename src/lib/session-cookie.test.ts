@@ -772,6 +772,27 @@ describe("syncSessionCookieInProxy", () => {
     expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 
+  test("protects a recovered cookie from delayed predecessor requests after a UserInfo outage", async () => {
+    const cookieName = "authjs.session-token";
+    const expiredCookie = await encodeSessionCookie(makeToken(), cookieName);
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json({ access_token: "at-2", expires_in: 600, refresh_token: "rt-2" }))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const req = new NextRequest("http://localhost:3000/dashboard", {
+      headers: { cookie: `${cookieName}=${expiredCookie}` },
+    });
+
+    const result = await syncSessionCookieInProxy(req, new Headers(req.headers));
+    const persisted = await decode({ token: result![0].value, secret: TEST_SECRET, salt: cookieName });
+    expect(persisted?.refreshToken).toBe("rt-2");
+
+    const delayedHeaders = new Headers(req.headers);
+    expect(await syncSessionCookieInProxy(req, delayedHeaders)).toBeNull();
+    expect(delayedHeaders.get("cookie")).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   test("preserves browser cookie when scheduled token refresh fails with transient 503", async () => {
     const cookieName = "authjs.session-token";
     const expiredCookie = await encodeSessionCookie(makeToken(), cookieName);

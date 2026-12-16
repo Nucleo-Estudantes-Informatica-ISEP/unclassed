@@ -4,6 +4,7 @@ import { afterEach, expect, test, vi } from "vitest";
 import {
   resetRefreshStateForTests,
   revokeProviderRefreshToken,
+  runWithSessionUnavailableContext,
 } from "@/lib/auth-refresh";
 import { env } from "@/lib/env";
 import { logger } from "@/lib/logger";
@@ -143,6 +144,43 @@ test("signOut event revokes the provider refresh token", async () => {
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(url).toBe("https://auth.example.test/oauth/v2/revoke");
     expect((init.body as URLSearchParams).get("token")).toBe("rt-signout");
+  } finally {
+    Object.assign(env, previousEnv);
+  }
+});
+
+
+test("reports definitive AuthNEI logout after rotating the token", async () => {
+  const config = vi.mocked(NextAuth).mock.calls[0][0] as NextAuthConfig;
+  const previousEnv = {
+    AUTH_ISSUER_URL: env.AUTH_ISSUER_URL,
+    AUTH_CLIENT_ID: env.AUTH_CLIENT_ID,
+    AUTH_CLIENT_SECRET: env.AUTH_CLIENT_SECRET,
+  };
+  Object.assign(env, {
+    AUTH_ISSUER_URL: "https://auth.example.test",
+    AUTH_CLIENT_ID: "client-id",
+    AUTH_CLIENT_SECRET: "client-secret",
+  });
+  const fetchMock = vi.fn()
+    .mockResolvedValueOnce(Response.json({ access_token: "at-2", expires_in: 600, refresh_token: "rt-2" }))
+    .mockResolvedValueOnce(Response.json({ sub: "user-1", email_verified: true }))
+    .mockResolvedValueOnce(new Response(null, { status: 404 }));
+  vi.stubGlobal("fetch", fetchMock);
+
+  try {
+    const outcome = await runWithSessionUnavailableContext(async () => config.callbacks!.jwt!({
+      token: {
+        sub: "user-1",
+        zitadelSub: "user-1",
+        authNeiSessionId: "session-1",
+        accessTokenExpiresAt: Date.now() - 1_000,
+        refreshToken: "rt-1",
+      },
+      user: {} as never,
+    }));
+    expect(outcome).toMatchObject({ result: null, confirmedEnded: true });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   } finally {
     Object.assign(env, previousEnv);
   }
