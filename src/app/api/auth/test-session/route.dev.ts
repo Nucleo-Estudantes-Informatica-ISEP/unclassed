@@ -17,6 +17,7 @@ const createSessionSchema = z
     accessTokenExpiresAt: z.number().finite().optional(),
     idToken: z.string().min(1).optional(),
     zitadelSub: z.string().min(1).optional(),
+    authNeiSessionId: z.string().min(1).optional(),
   })
   .strict();
 const cleanupSchema = z.object({ userId: z.string().regex(/^[a-f0-9]{24}$/i) });
@@ -74,6 +75,8 @@ export async function POST(request: NextRequest) {
     ? "__Secure-authjs.session-token"
     : "authjs.session-token";
 
+  const authNeiSessionId =
+    sessionOverrides.authNeiSessionId ?? `e2e-session-${user.id}`;
   const token = await encode({
     token: {
       sub: user.id,
@@ -82,6 +85,7 @@ export async function POST(request: NextRequest) {
       localUserId: user.id,
       role,
       authNeiRoles,
+      authNeiSessionId,
       zitadelSub: sessionOverrides.zitadelSub ?? `e2e-${user.id}`,
       accessToken: "e2e-test-token",
       accessTokenExpiresAt:
@@ -101,7 +105,11 @@ export async function POST(request: NextRequest) {
     salt: cookieName,
   });
 
-  const response = NextResponse.json({ userId: user.id, role });
+  const response = NextResponse.json({
+    userId: user.id,
+    role,
+    authNeiSessionId,
+  });
   response.cookies.set(cookieName, token, {
     httpOnly: true,
     secure: isSecure,

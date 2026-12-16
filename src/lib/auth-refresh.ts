@@ -65,6 +65,11 @@ type TrackedRotation = {
   trackedUntil: number;
 };
 
+type UnavailableSessionCheck = {
+  expiresAt: number;
+  rotatedToken?: JWT;
+};
+
 type RefreshCoordinatorState = {
   inFlight: Map<string, Promise<RefreshOutcome>>;
   recentSuccess: Map<string, CachedRefresh>;
@@ -72,9 +77,15 @@ type RefreshCoordinatorState = {
   replacedFrom: Map<string, { prevKey: string; trackedUntil: number }>;
   revokedTokens: Map<string, number>;
   sessionChecks: Map<string, Promise<AuthNeiSessionStatus>>;
+  verifiedRequestSessions: Map<string, number>;
+  unavailableSessionChecks: Map<string, UnavailableSessionCheck>;
 };
 
-export type AuthNeiSessionStatus = "active" | "ended" | "unavailable";
+export type AuthNeiSessionStatus =
+  | "active"
+  | "ended"
+  | "unauthorized"
+  | "unavailable";
 
 export const ZITADEL_AUDIENCE_SCOPE =
   "urn:zitadel:iam:org:project:id:zitadel:aud";
@@ -131,6 +142,8 @@ function getCoordinatorState(): RefreshCoordinatorState {
       replacedFrom: new Map(),
       revokedTokens: new Map(),
       sessionChecks: new Map(),
+      verifiedRequestSessions: new Map(),
+      unavailableSessionChecks: new Map(),
     };
   }
   return globalRefreshState.unclassedAuthRefreshState;
@@ -841,19 +854,100 @@ export async function revokeProviderRefreshToken(
   }
 }
 
+const REQUEST_VERIFIED_TTL_MS = 5_000;
+
+function pruneTimestampMap(map: Map<string, number>, now: number, maxSize: number) {
+  for (const [key, expiresAt] of map) {
+    if (expiresAt <= now) map.delete(key);
+  }
+  while (map.size > maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+export function markRequestSessionVerified(
+  requestId: string | null | undefined,
+  sessionId: string | undefined,
+  accessToken: string | undefined
+) {
+  if (!requestId || !sessionId?.trim() || !accessToken?.trim()) return;
+  const state = getCoordinatorState();
+  const now = Date.now();
+  pruneTimestampMap(state.verifiedRequestSessions, now, MAX_CACHED_REFRESHES);
+  const key = `${requestId}:${sessionId.trim()}:${hashRefreshToken(accessToken)}`;
+  state.verifiedRequestSessions.set(key, now + REQUEST_VERIFIED_TTL_MS);
+}
+
+export function consumeRequestSessionVerified(
+  requestId: string | null | undefined,
+  sessionId: string | undefined,
+  accessToken: string | undefined
+): boolean {
+  if (!requestId || !sessionId?.trim() || !accessToken?.trim()) return false;
+  const state = getCoordinatorState();
+  const key = `${requestId}:${sessionId.trim()}:${hashRefreshToken(accessToken)}`;
+  const expiresAt = state.verifiedRequestSessions.get(key);
+  state.verifiedRequestSessions.delete(key);
+  return typeof expiresAt === "number" && expiresAt > Date.now();
+}
+
+export function markSessionCheckUnavailable(
+  sessionId: string | undefined,
+  accessToken: string | undefined,
+  rotatedToken?: JWT
+) {
+  if (!sessionId?.trim() || !accessToken?.trim()) return;
+  const state = getCoordinatorState();
+  const now = Date.now();
+  for (const [entryKey, entry] of state.unavailableSessionChecks) {
+    if (entry.expiresAt <= now) {
+      state.unavailableSessionChecks.delete(entryKey);
+    }
+  }
+  while (state.unavailableSessionChecks.size >= MAX_CACHED_REFRESHES) {
+    const oldestKey = state.unavailableSessionChecks.keys().next().value;
+    if (!oldestKey) break;
+    state.unavailableSessionChecks.delete(oldestKey);
+  }
+  const key = `${sessionId.trim()}:${hashRefreshToken(accessToken)}`;
+  state.unavailableSessionChecks.set(key, {
+    expiresAt: now + REQUEST_VERIFIED_TTL_MS,
+    rotatedToken,
+  });
+}
+
+export function consumeSessionCheckUnavailable(
+  sessionId: string | undefined,
+  accessToken: string | undefined
+): { unavailable: true; rotatedToken?: JWT } | null {
+  if (!sessionId?.trim() || !accessToken?.trim()) return null;
+  const state = getCoordinatorState();
+  const key = `${sessionId.trim()}:${hashRefreshToken(accessToken)}`;
+  const entry = state.unavailableSessionChecks.get(key);
+  state.unavailableSessionChecks.delete(key);
+  if (!entry || entry.expiresAt <= Date.now()) {
+    return null;
+  }
+  return { unavailable: true, rotatedToken: entry.rotatedToken };
+}
+
 export async function checkAuthNeiSession(
   sessionId: string | undefined,
   accessToken: string | undefined,
   config?: { issuer?: string; timeoutMs?: number }
 ): Promise<AuthNeiSessionStatus> {
-  if (!sessionId || !accessToken) return "ended";
+  const normalizedSessionId = trimOptional(sessionId);
+  const normalizedAccessToken = trimOptional(accessToken);
+  if (!normalizedSessionId || !normalizedAccessToken) return "ended";
   const issuer = trimOptional(
     config?.issuer ?? process.env.AUTH_ISSUER_URL
   )?.replace(/\/+$/, "");
   if (!issuer) return "unavailable";
 
   const state = getCoordinatorState();
-  const key = `${sessionId}:${accessToken}`;
+  const key = `${issuer}:${normalizedSessionId}:${hashRefreshToken(normalizedAccessToken)}`;
   const inFlight = state.sessionChecks.get(key);
   if (inFlight) return inFlight;
 
@@ -861,33 +955,37 @@ export async function checkAuthNeiSession(
   const request = (async (): Promise<AuthNeiSessionStatus> => {
     try {
       const response = await fetch(
-        `${issuer}/v2/sessions/${encodeURIComponent(sessionId)}`,
+        `${issuer}/v2/sessions/${encodeURIComponent(normalizedSessionId)}`,
         {
           cache: "no-store",
           redirect: "error",
           signal: AbortSignal.timeout(timeoutMs),
-          headers: { Authorization: `Bearer ${accessToken}` },
+          headers: { Authorization: `Bearer ${normalizedAccessToken}` },
         }
       );
-      if (response.status === 401 || response.status === 404) return "ended";
+      if (response.status === 401) return "unauthorized";
+      if (response.status === 404) return "ended";
       if (!response.ok) return "unavailable";
 
       const payload = (await response.json()) as {
         session?: { id?: string; expirationDate?: string };
-      };
-      if (payload.session?.id !== sessionId) return "ended";
-      if (
-        payload.session.expirationDate &&
-        Date.parse(payload.session.expirationDate) <= Date.now()
-      ) {
-        return "ended";
+      } | null;
+      if (!payload || typeof payload !== "object") return "ended";
+      if (payload.session?.id !== normalizedSessionId) return "ended";
+      if (payload.session.expirationDate !== undefined) {
+        const expiresAt = Date.parse(payload.session.expirationDate);
+        if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+          return "ended";
+        }
       }
       return "active";
     } catch {
       return "unavailable";
     }
   })().finally(() => {
-    state.sessionChecks.delete(key);
+    if (state.sessionChecks.get(key) === request) {
+      state.sessionChecks.delete(key);
+    }
   });
 
   state.sessionChecks.set(key, request);
@@ -902,4 +1000,6 @@ export function resetRefreshStateForTests() {
   state.replacedFrom.clear();
   state.revokedTokens.clear();
   state.sessionChecks.clear();
+  state.verifiedRequestSessions.clear();
+  state.unavailableSessionChecks.clear();
 }

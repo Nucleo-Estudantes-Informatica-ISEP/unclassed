@@ -26,6 +26,7 @@ function hasValidClientAuth(request) {
 const grants = new Map();
 const refreshTokenToGrant = new Map();
 const accessTokenToGrant = new Map();
+const endedSessions = new Set();
 
 async function readBody(request) {
   const chunks = [];
@@ -235,6 +236,42 @@ createServer(async (request, response) => {
       );
     }
     return sendJson(response, 200, claims);
+  }
+
+  if (pathname.startsWith("/v2/sessions/")) {
+    const sessionId = decodeURIComponent(pathname.slice("/v2/sessions/".length));
+    if (request.method === "DELETE") {
+      endedSessions.add(sessionId);
+      return sendJson(response, 200, { ok: true });
+    }
+    if (request.method === "GET") {
+      const authHeader = request.headers.authorization || "";
+      const accessToken = authHeader.startsWith("Bearer ")
+        ? authHeader.slice("Bearer ".length)
+        : "";
+      if (!accessToken) {
+        response.writeHead(401).end();
+        return;
+      }
+      if (endedSessions.has(sessionId)) {
+        response.writeHead(404).end();
+        return;
+      }
+      const grantId = accessTokenToGrant.get(accessToken);
+      if (grantId) {
+        const grant = grants.get(grantId);
+        if (!grant || grant.revoked) {
+          response.writeHead(401).end();
+          return;
+        }
+        return sendJson(response, 200, { session: { id: sessionId } });
+      }
+      if (accessToken === "e2e-test-token" && sessionId.startsWith("e2e-session-")) {
+        return sendJson(response, 200, { session: { id: sessionId } });
+      }
+      response.writeHead(401).end();
+      return;
+    }
   }
 
   if (pathname === "/oauth/v2/revoke" && request.method === "POST") {

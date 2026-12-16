@@ -1,10 +1,12 @@
-import type { NextRequest } from "next/server";
+import { NextResponse, type NextRequest } from "next/server";
 import { decode, encode, type JWT } from "next-auth/jwt";
 
 import {
   checkAuthNeiSession,
+  consumeSessionCheckUnavailable,
   isRefreshTokenRevoked,
   isSupersededRefreshToken,
+  markRequestSessionVerified,
   needsProviderTokenRefresh,
   refreshProviderToken,
 } from "@/lib/auth-refresh";
@@ -272,6 +274,78 @@ export async function isSupersededSessionRequest(
   return isSupersededRefreshToken(token.refreshToken);
 }
 
+export async function resolveUnavailableSessionResponse(
+  request: NextRequest,
+  response: Response
+): Promise<Response | null> {
+  const secret = resolveAuthSecret();
+  if (!secret) return null;
+
+  const secure = resolveUseSecureCookies(request);
+  const baseName = secure
+    ? "__Secure-authjs.session-token"
+    : "authjs.session-token";
+  const existing = readSessionCookie(request, baseName);
+  if (!existing) return null;
+
+  let token: JWT | null = null;
+  try {
+    token = await decode({
+      token: existing.value,
+      secret,
+      salt: baseName,
+    });
+  } catch {
+    return null;
+  }
+
+  if (!token) return null;
+  const outcome = consumeSessionCheckUnavailable(
+    token.authNeiSessionId,
+    token.accessToken
+  );
+  if (!outcome) return null;
+
+  const stripped = stripSessionSetCookies(response);
+  if (!outcome.rotatedToken) {
+    return stripped;
+  }
+
+  const encoded = await encode({
+    token: outcome.rotatedToken,
+    secret,
+    salt: baseName,
+    maxAge: SESSION_MAX_AGE_SECONDS,
+  });
+  const nextChunks = chunkSessionToken(baseName, encoded);
+  const nextNames = new Set(nextChunks.map((chunk) => chunk.name));
+  const expires = new Date(Date.now() + SESSION_MAX_AGE_SECONDS * 1000);
+  const baseCookieOptions: SessionCookieMutation["options"] = {
+    httpOnly: true,
+    sameSite: "lax",
+    path: "/",
+    secure,
+  };
+
+  const merged = new NextResponse(stripped.body, {
+    status: stripped.status,
+    statusText: stripped.statusText,
+    headers: stripped.headers,
+  });
+  for (const name of existing.names) {
+    if (!nextNames.has(name)) {
+      merged.cookies.set(name, "", { ...baseCookieOptions, maxAge: 0 });
+    }
+  }
+  for (const chunk of nextChunks) {
+    merged.cookies.set(chunk.name, chunk.value, {
+      ...baseCookieOptions,
+      expires,
+    });
+  }
+  return merged;
+}
+
 export async function syncSessionCookieInProxy(
   request: NextRequest,
   requestHeaders: Headers
@@ -309,17 +383,6 @@ export async function syncSessionCookieInProxy(
     return null;
   }
 
-  const alreadyInvalid =
-    Boolean(token.error) || isRefreshTokenRevoked(token.refreshToken);
-  const needsRefresh = !alreadyInvalid && needsProviderTokenRefresh(token);
-  const superseded = !alreadyInvalid && isSupersededRefreshToken(token.refreshToken);
-  const refreshed =
-    alreadyInvalid || superseded
-      ? { ...token, error: "RefreshAccessTokenError" as const }
-      : needsRefresh
-        ? await refreshProviderToken(token)
-        : token;
-
   const baseCookieOptions = {
     httpOnly: true as const,
     sameSite: "lax" as const,
@@ -327,37 +390,91 @@ export async function syncSessionCookieInProxy(
     secure,
   };
 
-  if (refreshed.error) {
+  const clearExistingCookies = () =>
+    existing.names.map((name) => ({
+      name,
+      value: "",
+      options: { ...baseCookieOptions, maxAge: 0 },
+    }));
+
+  const missingSessionId = !token.authNeiSessionId?.trim();
+  const alreadyInvalid =
+    Boolean(token.error) ||
+    missingSessionId ||
+    isRefreshTokenRevoked(token.refreshToken);
+  const superseded =
+    !alreadyInvalid && isSupersededRefreshToken(token.refreshToken);
+
+  if (alreadyInvalid || superseded) {
     rewriteRequestCookieHeader(requestHeaders, baseName, []);
-    // A delayed request carrying an already-rotated predecessor fails closed
-    // without emitting Max-Age=0, so it cannot wipe the browser's newer cookie.
     if (
       superseded ||
       (!alreadyInvalid && isSupersededRefreshToken(token.refreshToken))
     ) {
       return null;
     }
-    return existing.names.map((name) => ({
-      name,
-      value: "",
-      options: { ...baseCookieOptions, maxAge: 0 },
-    }));
+    return clearExistingCookies();
   }
 
-  const sessionStatus = await checkAuthNeiSession(
-    refreshed.authNeiSessionId,
-    refreshed.accessToken
-  );
-  if (sessionStatus === "ended") {
+  let didRefresh = needsProviderTokenRefresh(token);
+  let activeToken: JWT = didRefresh
+    ? await refreshProviderToken(token)
+    : token;
+
+  if (activeToken.error) {
     rewriteRequestCookieHeader(requestHeaders, baseName, []);
-    return existing.names.map((name) => ({
-      name,
-      value: "",
-      options: { ...baseCookieOptions, maxAge: 0 },
-    }));
+    if (isSupersededRefreshToken(token.refreshToken)) {
+      return null;
+    }
+    return clearExistingCookies();
   }
 
-  if (!needsRefresh) {
+  let sessionStatus = await checkAuthNeiSession(
+    activeToken.authNeiSessionId,
+    activeToken.accessToken
+  );
+
+  // If an unrefreshed access token received 401 (e.g. clock skew or early expiry),
+  // attempt one refresh before concluding that the AuthNEI session has ended.
+  if (
+    sessionStatus === "unauthorized" &&
+    !didRefresh &&
+    token.refreshToken &&
+    !isRefreshTokenRevoked(token.refreshToken) &&
+    !isSupersededRefreshToken(token.refreshToken)
+  ) {
+    didRefresh = true;
+    activeToken = await refreshProviderToken(token);
+    if (activeToken.error) {
+      rewriteRequestCookieHeader(requestHeaders, baseName, []);
+      if (isSupersededRefreshToken(token.refreshToken)) {
+        return null;
+      }
+      return clearExistingCookies();
+    }
+    sessionStatus = await checkAuthNeiSession(
+      activeToken.authNeiSessionId,
+      activeToken.accessToken
+    );
+  }
+
+  if (sessionStatus === "ended" || sessionStatus === "unauthorized") {
+    rewriteRequestCookieHeader(requestHeaders, baseName, []);
+    if (isSupersededRefreshToken(token.refreshToken)) {
+      return null;
+    }
+    return clearExistingCookies();
+  }
+
+  if (sessionStatus === "active") {
+    markRequestSessionVerified(
+      requestHeaders.get("x-request-id"),
+      activeToken.authNeiSessionId,
+      activeToken.accessToken
+    );
+  }
+
+  if (!didRefresh) {
     if (sessionStatus === "unavailable") {
       rewriteRequestCookieHeader(requestHeaders, baseName, []);
     }
@@ -365,7 +482,7 @@ export async function syncSessionCookieInProxy(
   }
 
   const encoded = await encode({
-    token: refreshed,
+    token: activeToken,
     secret,
     salt: baseName,
     maxAge: SESSION_MAX_AGE_SECONDS,

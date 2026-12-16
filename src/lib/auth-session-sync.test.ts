@@ -3,7 +3,9 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import {
   buildAuthScopes,
   checkAuthNeiSession,
+  consumeRequestSessionVerified,
   extractAuthNeiSessionId,
+  markRequestSessionVerified,
   resetRefreshStateForTests,
   ZITADEL_AUDIENCE_SCOPE,
 } from "./auth-refresh";
@@ -24,7 +26,9 @@ describe("buildAuthScopes", () => {
       `openid email profile ${ZITADEL_AUDIENCE_SCOPE}`
     );
     expect(
-      buildAuthScopes(`openid ${ZITADEL_AUDIENCE_SCOPE} email ${ZITADEL_AUDIENCE_SCOPE}`)
+      buildAuthScopes(
+        `openid ${ZITADEL_AUDIENCE_SCOPE} email ${ZITADEL_AUDIENCE_SCOPE}`
+      )
     ).toBe(`openid ${ZITADEL_AUDIENCE_SCOPE} email`);
     expect(buildAuthScopes("   ")).toBe(
       `openid email profile offline_access ${ZITADEL_AUDIENCE_SCOPE}`
@@ -34,24 +38,31 @@ describe("buildAuthScopes", () => {
 
 describe("extractAuthNeiSessionId", () => {
   test("prefers trimmed profile.sid and falls back to id_token sid claim", () => {
-    const payload = Buffer.from(JSON.stringify({ sid: "sid-from-jwt" })).toString(
+    const header = Buffer.from(JSON.stringify({ alg: "RS256" })).toString(
       "base64url"
     );
-    const idToken = `eyJhbGciOiJSUzI1NiJ9.${payload}.sig`;
+    const payload = Buffer.from(
+      JSON.stringify({ sid: "sid-from-jwt" })
+    ).toString("base64url");
+    const idToken = `${header}.${payload}.sig`;
 
     expect(extractAuthNeiSessionId({ sid: "  sid-profile  " }, idToken)).toBe(
       "sid-profile"
     );
-    expect(extractAuthNeiSessionId({ sid: "   " }, idToken)).toBe("sid-from-jwt");
+    expect(extractAuthNeiSessionId({ sid: "   " }, idToken)).toBe(
+      "sid-from-jwt"
+    );
     expect(extractAuthNeiSessionId(undefined, idToken)).toBe("sid-from-jwt");
     expect(extractAuthNeiSessionId(undefined, "not-a-jwt")).toBeUndefined();
   });
 });
 
 describe("checkAuthNeiSession", () => {
-  test("returns ended when sessionId or accessToken is missing", async () => {
+  test("returns ended when sessionId or accessToken is missing or blank", async () => {
     expect(await checkAuthNeiSession(undefined, "token")).toBe("ended");
+    expect(await checkAuthNeiSession("   ", "token")).toBe("ended");
     expect(await checkAuthNeiSession("sid-1", undefined)).toBe("ended");
+    expect(await checkAuthNeiSession("sid-1", "   ")).toBe("ended");
   });
 
   test("returns unavailable when issuer is missing", async () => {
@@ -89,7 +100,7 @@ describe("checkAuthNeiSession", () => {
     );
   });
 
-  test("returns ended on 401, 404, mismatched id, or expired session and unavailable on 503", async () => {
+  test("classifies 401, 404, mismatched id, expired/malformed dates, null JSON, 403/503, and network errors", async () => {
     vi.stubEnv("AUTH_ISSUER_URL", "https://auth.example.test");
     const fetchMock = vi
       .fn()
@@ -104,13 +115,38 @@ describe("checkAuthNeiSession", () => {
           },
         })
       )
-      .mockResolvedValueOnce(new Response(null, { status: 503 }));
+      .mockResolvedValueOnce(
+        Response.json({
+          session: { id: "sid-1", expirationDate: "not-a-date" },
+        })
+      )
+      .mockResolvedValueOnce(Response.json(null))
+      .mockResolvedValueOnce(new Response(null, { status: 403 }))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockRejectedValueOnce(new Error("network timeout"));
     vi.stubGlobal("fetch", fetchMock);
 
-    expect(await checkAuthNeiSession("sid-1", "t1")).toBe("ended");
+    expect(await checkAuthNeiSession("sid-1", "t1")).toBe("unauthorized");
     expect(await checkAuthNeiSession("sid-1", "t2")).toBe("ended");
     expect(await checkAuthNeiSession("sid-1", "t3")).toBe("ended");
     expect(await checkAuthNeiSession("sid-1", "t4")).toBe("ended");
-    expect(await checkAuthNeiSession("sid-1", "t5")).toBe("unavailable");
+    expect(await checkAuthNeiSession("sid-1", "t5")).toBe("ended");
+    expect(await checkAuthNeiSession("sid-1", "t6")).toBe("ended");
+    expect(await checkAuthNeiSession("sid-1", "t7")).toBe("unavailable");
+    expect(await checkAuthNeiSession("sid-1", "t8")).toBe("unavailable");
+    expect(await checkAuthNeiSession("sid-1", "t9")).toBe("unavailable");
+  });
+
+  test("marks and consumes single-use request-scoped session verification", () => {
+    markRequestSessionVerified("req-1", "sid-1", "access-1");
+    expect(consumeRequestSessionVerified("req-1", "sid-1", "access-2")).toBe(
+      false
+    );
+    expect(consumeRequestSessionVerified("req-1", "sid-1", "access-1")).toBe(
+      true
+    );
+    expect(consumeRequestSessionVerified("req-1", "sid-1", "access-1")).toBe(
+      false
+    );
   });
 });

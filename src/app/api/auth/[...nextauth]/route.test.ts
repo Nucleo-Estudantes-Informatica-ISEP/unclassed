@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { NextRequest, NextResponse } from "next/server";
-import { encode } from "next-auth/jwt";
+import { decode, encode } from "next-auth/jwt";
 import { afterEach, expect, test, vi } from "vitest";
 
 import { authorizeRequest } from "@/lib/apiAccess";
 import {
+  markSessionCheckUnavailable,
   REFRESH_GRACE_MS,
   refreshProviderToken,
   resetRefreshStateForTests,
@@ -396,3 +397,82 @@ test("GET and POST /api/auth/session preserve replacement session cookies with o
   await runMixedRenewalCheck("GET");
   await runMixedRenewalCheck("POST");
 });
+
+test.each([
+  ["GET", GET],
+  ["POST", POST],
+] as const)(
+  "%s /api/auth/session preserves existing or rotated session cookies during transient AuthNEI outage",
+  async (method, route) => {
+    const secret = "route-test-auth-secret-at-least-32-chars";
+    const cookieName = "authjs.session-token";
+    vi.stubEnv("AUTH_SECRET", secret);
+    vi.stubEnv("AUTH_URL", "");
+    vi.stubEnv("NEXTAUTH_URL", "");
+
+    const incomingToken = {
+      sub: "user-1",
+      zitadelSub: "zitadel-sub-1",
+      accessToken: "at-1",
+      accessTokenExpiresAt: Date.now() + 60_000,
+      refreshToken: "rt-1",
+      authNeiSessionId: "sess-503",
+    };
+    const incomingCookie = await encode({
+      token: incomingToken,
+      secret,
+      salt: cookieName,
+    });
+
+    // Case 1: transient 503 without refresh -> strips deletion cookie, returns null.
+    vi.mocked(handlers[method]).mockImplementationOnce(async () => {
+      markSessionCheckUnavailable("sess-503", "at-1");
+      const res = NextResponse.json(null, { status: 200 });
+      res.cookies.set(cookieName, "", { maxAge: 0, path: "/" });
+      return res;
+    });
+    const noRotateRes = await route(
+      new NextRequest("http://localhost:3000/api/auth/session", {
+        method,
+        headers: { cookie: `${cookieName}=${incomingCookie}` },
+      })
+    );
+    expect(noRotateRes.status).toBe(200);
+    expect(await noRotateRes.json()).toBeNull();
+    expect(noRotateRes.headers.getSetCookie().join("; ")).not.toContain(cookieName);
+
+    // Case 2: refresh succeeded before transient 503 -> persists rotated credentials, returns null.
+    const rotatedToken = {
+      ...incomingToken,
+      accessToken: "at-rotated",
+      refreshToken: "rt-rotated",
+      accessTokenExpiresAt: Date.now() + 600_000,
+    };
+    vi.mocked(handlers[method]).mockImplementationOnce(async () => {
+      markSessionCheckUnavailable("sess-503", "at-1", rotatedToken);
+      const res = NextResponse.json(null, { status: 200 });
+      res.cookies.set(cookieName, "", { maxAge: 0, path: "/" });
+      return res;
+    });
+    const rotatedRes = await route(
+      new NextRequest("http://localhost:3000/api/auth/session", {
+        method,
+        headers: { cookie: `${cookieName}=${incomingCookie}` },
+      })
+    );
+    expect(rotatedRes.status).toBe(200);
+    expect(await rotatedRes.json()).toBeNull();
+    const setCookies = rotatedRes.headers.getSetCookie();
+    expect(setCookies.some((c) => c.includes("Max-Age=0"))).toBe(false);
+    const cookieHeader = setCookies.find((c) => c.startsWith(`${cookieName}=`));
+    expect(cookieHeader).toBeDefined();
+    const rawValue = cookieHeader!.slice(`${cookieName}=`.length).split(";")[0];
+    const decoded = await decode({
+      token: rawValue,
+      secret,
+      salt: cookieName,
+    });
+    expect(decoded?.accessToken).toBe("at-rotated");
+    expect(decoded?.refreshToken).toBe("rt-rotated");
+  }
+);

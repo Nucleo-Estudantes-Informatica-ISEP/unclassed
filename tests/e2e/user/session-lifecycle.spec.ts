@@ -452,4 +452,58 @@ test.describe("AuthNEI session renewal and revocation", () => {
       await issuerApi.dispose();
     }
   });
+
+  test("clears a fresh Unclassed session after global AuthNEI logout", async ({
+    browser,
+    baseURL,
+  }) => {
+    const issuerApi = await request.newContext({ baseURL: ISSUER_URL });
+    const context = await browser.newContext({ baseURL });
+    let userId: string | undefined;
+
+    try {
+      if (!E2E_SECRET) {
+        throw new Error(
+          "E2E_TEST_SECRET is required for session lifecycle E2E tests"
+        );
+      }
+      const sessionRes = await context.request.post(
+        "/api/auth/test-session?role=USER",
+        {
+          headers: { "x-e2e-secret": E2E_SECRET },
+          data: {
+            accessTokenExpiresAt: Date.now() + 10 * 60_000,
+          },
+        }
+      );
+      expect(sessionRes.status()).toBe(200);
+      const seeded = (await sessionRes.json()) as {
+        userId: string;
+        authNeiSessionId: string;
+      };
+      userId = seeded.userId;
+
+      await suppressDevReloads(context);
+      const page = await context.newPage();
+      await page.goto("/dashboard");
+      await expect(page).toHaveURL(/\/dashboard/);
+
+      // Simulate global logout in AuthNEI from another application.
+      const endRes = await issuerApi.delete(
+        `/v2/sessions/${encodeURIComponent(seeded.authNeiSessionId)}`
+      );
+      expect(endRes.status()).toBe(200);
+
+      await page.reload();
+      await expect(page).toHaveURL(/\/login/);
+      const cookiesAfter = await context.cookies();
+      expect(
+        cookiesAfter.some((c) => c.name.includes("authjs.session-token"))
+      ).toBe(false);
+    } finally {
+      if (userId) await deleteFixtureUser(context.request, userId);
+      await context.close();
+      await issuerApi.dispose();
+    }
+  });
 });

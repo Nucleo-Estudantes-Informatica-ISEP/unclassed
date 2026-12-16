@@ -395,6 +395,7 @@ describe("syncSessionCookieInProxy", () => {
         .mockResolvedValueOnce(
           Response.json({ sub: "zitadel-sub-1", email_verified: true })
         )
+        .mockResolvedValueOnce(Response.json({ session: { id: "session-1" } }))
     );
     const trustedReq = new NextRequest("http://internal-app:3000/dashboard", {
       headers: {
@@ -429,6 +430,7 @@ describe("syncSessionCookieInProxy", () => {
         .mockResolvedValueOnce(
           Response.json({ sub: "zitadel-sub-1", email_verified: true })
         )
+        .mockResolvedValueOnce(Response.json({ session: { id: "session-1" } }))
     );
     const untrustedReq = new NextRequest("http://localhost:3000/dashboard", {
       headers: {
@@ -697,5 +699,76 @@ describe("syncSessionCookieInProxy", () => {
     expect(mutations).toHaveLength(1);
     expect(mutations![0].options.maxAge).toBe(0);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  test("persists rotated cookie while failing closed when session check is unavailable after refresh", async () => {
+    const cookieName = "authjs.session-token";
+    const expiredCookie = await encodeSessionCookie(makeToken(), cookieName);
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          Response.json({
+            access_token: "at-2",
+            expires_in: 600,
+            refresh_token: "rt-2",
+          })
+        )
+        .mockResolvedValueOnce(
+          Response.json({ sub: "zitadel-sub-1", email_verified: true })
+        )
+        .mockResolvedValueOnce(new Response(null, { status: 503 }))
+    );
+
+    const req = new NextRequest("http://localhost:3000/dashboard", {
+      headers: { cookie: `theme=dark; ${cookieName}=${expiredCookie}` },
+    });
+    const headers = new Headers(req.headers);
+    const mutations = await syncSessionCookieInProxy(req, headers);
+
+    expect(headers.get("cookie")).toBe("theme=dark");
+    expect(mutations).toHaveLength(1);
+    expect(mutations![0].options.maxAge).toBeUndefined();
+    const decoded = await decode({
+      token: mutations![0].value,
+      secret: TEST_SECRET,
+      salt: cookieName,
+    });
+    expect(decoded?.refreshToken).toBe("rt-2");
+  });
+
+  test("retries token refresh when an unrefreshed access token receives 401 from /v2/sessions", async () => {
+    const cookieName = "authjs.session-token";
+    const freshCookie = await encodeSessionCookie(
+      makeToken({ accessTokenExpiresAt: Date.now() + 5 * 60_000 }),
+      cookieName
+    );
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(null, { status: 401 }))
+      .mockResolvedValueOnce(
+        Response.json({
+          access_token: "at-2",
+          expires_in: 600,
+          refresh_token: "rt-2",
+        })
+      )
+      .mockResolvedValueOnce(
+        Response.json({ sub: "zitadel-sub-1", email_verified: true })
+      )
+      .mockResolvedValueOnce(Response.json({ session: { id: "session-1" } }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const req = new NextRequest("http://localhost:3000/dashboard", {
+      headers: { cookie: `${cookieName}=${freshCookie}` },
+    });
+    const headers = new Headers(req.headers);
+    const mutations = await syncSessionCookieInProxy(req, headers);
+
+    expect(mutations).toHaveLength(1);
+    expect(mutations![0].options.maxAge).toBeUndefined();
+    expect(headers.get("cookie")).toContain(`${cookieName}=${mutations![0].value}`);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 });
