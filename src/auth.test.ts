@@ -150,7 +150,7 @@ test("signOut event revokes the provider refresh token", async () => {
 });
 
 
-test("reports definitive AuthNEI logout after rotating the token", async () => {
+test.each([401, 404])("reports definitive AuthNEI session failure (%i) after rotation", async (status) => {
   const config = vi.mocked(NextAuth).mock.calls[0][0] as NextAuthConfig;
   const previousEnv = {
     AUTH_ISSUER_URL: env.AUTH_ISSUER_URL,
@@ -165,7 +165,7 @@ test("reports definitive AuthNEI logout after rotating the token", async () => {
   const fetchMock = vi.fn()
     .mockResolvedValueOnce(Response.json({ access_token: "at-2", expires_in: 600, refresh_token: "rt-2" }))
     .mockResolvedValueOnce(Response.json({ sub: "user-1", email_verified: true }))
-    .mockResolvedValueOnce(new Response(null, { status: 404 }));
+    .mockResolvedValueOnce(new Response(null, { status }));
   vi.stubGlobal("fetch", fetchMock);
 
   try {

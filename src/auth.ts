@@ -311,7 +311,7 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
         return null;
       }
       if (sessionStatus !== "active") {
-        if (sessionStatus === "ended" && !hasRotatedRefreshToken(activeToken.refreshToken)) {
+        if (!hasRotatedRefreshToken(activeToken.refreshToken)) {
           markSessionCheckEnded();
         }
         return null;
