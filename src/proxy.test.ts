@@ -97,6 +97,7 @@ test("persists refreshed session cookies on ordinary requests and clears them on
       accessTokenExpiresAt: Date.now() - 1_000,
       refreshToken: "rt-1",
       authNeiRoles: [],
+      authNeiSessionId: "session-1",
       role: "USER",
     },
     secret: "proxy-test-auth-secret-at-least-32-chars",
@@ -117,6 +118,7 @@ test("persists refreshed session cookies on ordinary requests and clears them on
       .mockResolvedValueOnce(
         Response.json({ sub: "zitadel-sub-1", email_verified: true })
       )
+      .mockResolvedValueOnce(Response.json({ session: { id: "session-1" } }))
   );
 
   const refreshedResponse = await proxy(
@@ -126,6 +128,9 @@ test("persists refreshed session cookies on ordinary requests and clears them on
   );
   expect(refreshedResponse.headers.get("set-cookie")).toContain(
     `${cookieName}=`
+  );
+  expect(refreshedResponse.headers.get("set-cookie")).not.toContain(
+    "Max-Age=0"
   );
   expect(refreshedResponse.headers.get("set-cookie")).toContain("HttpOnly");
   expect(refreshedResponse.headers.get("set-cookie")).toContain("Secure");

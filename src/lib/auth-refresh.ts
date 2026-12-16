@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import type { JWT } from "next-auth/jwt";
 
@@ -50,7 +51,7 @@ type RefreshedCredentials = {
 
 type RefreshOutcome =
   | { ok: true; credentials: RefreshedCredentials }
-  | { ok: false; rotatedRefreshToken?: string };
+  | { ok: false; rotatedRefreshToken?: string; transient?: boolean };
 
 type CachedRefresh = {
   credentials: RefreshedCredentials;
@@ -65,13 +66,64 @@ type TrackedRotation = {
   trackedUntil: number;
 };
 
+type SessionUnavailableContext = {
+  unavailable: boolean;
+  rotatedToken?: JWT;
+};
+
 type RefreshCoordinatorState = {
   inFlight: Map<string, Promise<RefreshOutcome>>;
   recentSuccess: Map<string, CachedRefresh>;
   rotations: Map<string, TrackedRotation>;
   replacedFrom: Map<string, { prevKey: string; trackedUntil: number }>;
   revokedTokens: Map<string, number>;
+  sessionChecks: Map<string, Promise<AuthNeiSessionStatus>>;
+  verifiedRequestSessions: Map<string, number>;
 };
+
+export type AuthNeiSessionStatus =
+  | "active"
+  | "ended"
+  | "unauthorized"
+  | "unavailable";
+
+export const ZITADEL_AUDIENCE_SCOPE =
+  "urn:zitadel:iam:org:project:id:zitadel:aud";
+const DEFAULT_AUTH_SCOPES = "openid email profile offline_access";
+
+export function buildAuthScopes(rawScopes?: string): string {
+  const base = rawScopes?.trim() ? rawScopes : DEFAULT_AUTH_SCOPES;
+  return Array.from(
+    new Set([...base.split(/\s+/).filter(Boolean), ZITADEL_AUDIENCE_SCOPE])
+  ).join(" ");
+}
+
+function extractSidFromJwt(jwt: string | undefined): string | undefined {
+  if (!jwt) return undefined;
+  const parts = jwt.split(".");
+  if (parts.length < 2) return undefined;
+  try {
+    const payload = JSON.parse(
+      Buffer.from(parts[1], "base64url").toString("utf8")
+    ) as Record<string, unknown>;
+    return typeof payload.sid === "string" && payload.sid.trim()
+      ? payload.sid.trim()
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function extractAuthNeiSessionId(
+  profile?: Record<string, unknown>,
+  idToken?: string
+): string | undefined {
+  const fromProfile =
+    typeof profile?.sid === "string" && profile.sid.trim()
+      ? profile.sid.trim()
+      : undefined;
+  return fromProfile ?? extractSidFromJwt(idToken);
+}
 
 // Next.js can load proxy, App Router renders, and Auth.js routes in separate
 // bundles within the same Node.js process. Sharing coordinator state on
@@ -79,7 +131,16 @@ type RefreshCoordinatorState = {
 // rotation grace window consistent across all of them.
 const globalRefreshState = globalThis as typeof globalThis & {
   unclassedAuthRefreshState?: RefreshCoordinatorState;
+  unclassedSessionUnavailableStorage?: AsyncLocalStorage<SessionUnavailableContext>;
 };
+
+function getSessionUnavailableStorage(): AsyncLocalStorage<SessionUnavailableContext> {
+  if (!globalRefreshState.unclassedSessionUnavailableStorage) {
+    globalRefreshState.unclassedSessionUnavailableStorage =
+      new AsyncLocalStorage<SessionUnavailableContext>();
+  }
+  return globalRefreshState.unclassedSessionUnavailableStorage;
+}
 
 function getCoordinatorState(): RefreshCoordinatorState {
   if (!globalRefreshState.unclassedAuthRefreshState) {
@@ -89,6 +150,8 @@ function getCoordinatorState(): RefreshCoordinatorState {
       rotations: new Map(),
       replacedFrom: new Map(),
       revokedTokens: new Map(),
+      sessionChecks: new Map(),
+      verifiedRequestSessions: new Map(),
     };
   }
   return globalRefreshState.unclassedAuthRefreshState;
@@ -256,6 +319,20 @@ export function isSupersededRefreshToken(
   );
 }
 
+export function hasRotatedRefreshToken(
+  refreshToken?: string | null,
+  now = Date.now()
+): boolean {
+  if (!refreshToken) return false;
+  const state = getCoordinatorState();
+  pruneRotationTracking(state, now);
+  const key = hashRefreshToken(refreshToken);
+  return (
+    !isKeyRevoked(state, key, now) &&
+    state.rotations.get(key)?.succeeded === true
+  );
+}
+
 export function needsProviderTokenRefresh(
   token: JWT,
   now = Date.now()
@@ -361,6 +438,8 @@ function pruneRecentCache(state: RefreshCoordinatorState, now: number) {
   }
 }
 
+class TransientRefreshError extends Error {}
+
 async function fetchUserInfo(
   issuer: string,
   accessToken: string,
@@ -375,6 +454,11 @@ async function fetchUserInfo(
   });
 
   if (!response.ok) {
+    if (response.status >= 500 || response.status === 429) {
+      throw new TransientRefreshError(
+        `ZITADEL userinfo temporarily failed with status ${response.status}`
+      );
+    }
     throw new Error(`ZITADEL userinfo failed with status ${response.status}`);
   }
 
@@ -406,6 +490,7 @@ async function executeProviderRefresh(
   }
 
   let rotatedRefreshToken: string | undefined;
+  let transientFailure = false;
 
   try {
     const response = await fetch(`${issuer}/oauth/v2/token`, {
@@ -422,9 +507,21 @@ async function executeProviderRefresh(
       signal: AbortSignal.timeout(timeoutMs),
     });
 
-    const refreshed = (await response
-      .json()
-      .catch(() => ({}))) as ZitadelRefreshResponse;
+    let refreshed: ZitadelRefreshResponse;
+    try {
+      refreshed = (await response.json()) as ZitadelRefreshResponse;
+    } catch (parseError) {
+      if (
+        parseError instanceof Error &&
+        (parseError.name === "TimeoutError" ||
+          parseError.name === "AbortError" ||
+          parseError instanceof TypeError)
+      ) {
+        transientFailure = true;
+        throw parseError;
+      }
+      refreshed = {};
+    }
     if (
       !response.ok ||
       typeof refreshed.access_token !== "string" ||
@@ -433,6 +530,9 @@ async function executeProviderRefresh(
       !Number.isFinite(refreshed.expires_in) ||
       refreshed.expires_in <= 0
     ) {
+      if (response.status >= 500 || response.status === 429) {
+        transientFailure = true;
+      }
       throw new Error(
         refreshed.error_description ||
           refreshed.error ||
@@ -503,7 +603,17 @@ async function executeProviderRefresh(
     } else if (debug) {
       console.warn("[auth][refresh] Failed to refresh ZITADEL session");
     }
-    return { ok: false, rotatedRefreshToken };
+    const isNetworkOrTimeout =
+      error instanceof TransientRefreshError ||
+      (error instanceof Error &&
+        (error.name === "TimeoutError" ||
+          error.name === "AbortError" ||
+          error instanceof TypeError));
+    return {
+      ok: false,
+      rotatedRefreshToken,
+      transient: transientFailure || isNetworkOrTimeout,
+    };
   }
 }
 
@@ -615,8 +725,23 @@ export async function refreshProviderToken(
 
   const outcome = await pending;
   const settledAt = Date.now();
+  if (!outcome.ok) {
+    if (outcome.transient && !isKeyRevoked(state, tokenKey, settledAt)) {
+      return {
+        ...token,
+        ...(outcome.rotatedRefreshToken
+          ? {
+              refreshToken: outcome.rotatedRefreshToken,
+              accessTokenExpiresAt: 0,
+              accessTokenRefreshAt: 0,
+            }
+          : {}),
+        error: "RefreshAccessTokenTransientError",
+      };
+    }
+    return invalidateProviderSession(token);
+  }
   if (
-    !outcome.ok ||
     isKeyRevoked(state, tokenKey, settledAt) ||
     isKeyRevoked(
       state,
@@ -799,6 +924,125 @@ export async function revokeProviderRefreshToken(
   }
 }
 
+const REQUEST_VERIFIED_TTL_MS = 5_000;
+
+function pruneTimestampMap(map: Map<string, number>, now: number, maxSize: number) {
+  for (const [key, expiresAt] of map) {
+    if (expiresAt <= now) map.delete(key);
+  }
+  while (map.size > maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+export function markRequestSessionVerified(
+  requestId: string | null | undefined,
+  sessionId: string | undefined,
+  accessToken: string | undefined
+) {
+  if (!requestId || !sessionId?.trim() || !accessToken?.trim()) return;
+  const state = getCoordinatorState();
+  const now = Date.now();
+  pruneTimestampMap(state.verifiedRequestSessions, now, MAX_CACHED_REFRESHES);
+  const key = `${requestId}:${sessionId.trim()}:${hashRefreshToken(accessToken)}`;
+  state.verifiedRequestSessions.set(key, now + REQUEST_VERIFIED_TTL_MS);
+}
+
+export function consumeRequestSessionVerified(
+  requestId: string | null | undefined,
+  sessionId: string | undefined,
+  accessToken: string | undefined
+): boolean {
+  if (!requestId || !sessionId?.trim() || !accessToken?.trim()) return false;
+  const state = getCoordinatorState();
+  const key = `${requestId}:${sessionId.trim()}:${hashRefreshToken(accessToken)}`;
+  const expiresAt = state.verifiedRequestSessions.get(key);
+  state.verifiedRequestSessions.delete(key);
+  return typeof expiresAt === "number" && expiresAt > Date.now();
+}
+
+export async function runWithSessionUnavailableContext<T>(
+  fn: () => Promise<T>
+): Promise<{ result: T; unavailable: boolean; rotatedToken?: JWT }> {
+  const ctx: SessionUnavailableContext = { unavailable: false };
+  const result = await getSessionUnavailableStorage().run(ctx, fn);
+  return {
+    result,
+    unavailable: ctx.unavailable,
+    rotatedToken: ctx.rotatedToken,
+  };
+}
+
+export function markSessionCheckUnavailable(rotatedToken?: JWT) {
+  const ctx = getSessionUnavailableStorage().getStore();
+  if (!ctx) return;
+  ctx.unavailable = true;
+  if (rotatedToken) {
+    ctx.rotatedToken = rotatedToken;
+  }
+}
+
+export async function checkAuthNeiSession(
+  sessionId: string | undefined,
+  accessToken: string | undefined,
+  config?: { issuer?: string; timeoutMs?: number }
+): Promise<AuthNeiSessionStatus> {
+  const normalizedSessionId = trimOptional(sessionId);
+  const normalizedAccessToken = trimOptional(accessToken);
+  if (!normalizedSessionId || !normalizedAccessToken) return "ended";
+  const issuer = trimOptional(
+    config?.issuer ?? process.env.AUTH_ISSUER_URL
+  )?.replace(/\/+$/, "");
+  if (!issuer) return "unavailable";
+
+  const state = getCoordinatorState();
+  const key = `${issuer}:${normalizedSessionId}:${hashRefreshToken(normalizedAccessToken)}`;
+  const inFlight = state.sessionChecks.get(key);
+  if (inFlight) return inFlight;
+
+  const timeoutMs = config?.timeoutMs ?? REFRESH_TIMEOUT_MS;
+  const request = (async (): Promise<AuthNeiSessionStatus> => {
+    try {
+      const response = await fetch(
+        `${issuer}/v2/sessions/${encodeURIComponent(normalizedSessionId)}`,
+        {
+          cache: "no-store",
+          redirect: "error",
+          signal: AbortSignal.timeout(timeoutMs),
+          headers: { Authorization: `Bearer ${normalizedAccessToken}` },
+        }
+      );
+      if (response.status === 401) return "unauthorized";
+      if (response.status === 404) return "ended";
+      if (!response.ok) return "unavailable";
+
+      const payload = (await response.json()) as {
+        session?: { id?: string; expirationDate?: string };
+      } | null;
+      if (!payload || typeof payload !== "object") return "ended";
+      if (payload.session?.id !== normalizedSessionId) return "ended";
+      if (payload.session.expirationDate !== undefined) {
+        const expiresAt = Date.parse(payload.session.expirationDate);
+        if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+          return "ended";
+        }
+      }
+      return "active";
+    } catch {
+      return "unavailable";
+    }
+  })().finally(() => {
+    if (state.sessionChecks.get(key) === request) {
+      state.sessionChecks.delete(key);
+    }
+  });
+
+  state.sessionChecks.set(key, request);
+  return request;
+}
+
 export function resetRefreshStateForTests() {
   const state = getCoordinatorState();
   state.inFlight.clear();
@@ -806,4 +1050,6 @@ export function resetRefreshStateForTests() {
   state.rotations.clear();
   state.replacedFrom.clear();
   state.revokedTokens.clear();
+  state.sessionChecks.clear();
+  state.verifiedRequestSessions.clear();
 }
