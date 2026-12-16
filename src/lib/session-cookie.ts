@@ -3,7 +3,7 @@ import { decode, encode, type JWT } from "next-auth/jwt";
 
 import {
   checkAuthNeiSession,
-  consumeSessionCheckUnavailable,
+  hasRotatedRefreshToken,
   isRefreshTokenRevoked,
   isSupersededRefreshToken,
   markRequestSessionVerified,
@@ -276,40 +276,24 @@ export async function isSupersededSessionRequest(
 
 export async function resolveUnavailableSessionResponse(
   request: NextRequest,
-  response: Response
+  response: Response,
+  outcome: { unavailable: boolean; rotatedToken?: JWT }
 ): Promise<Response | null> {
+  if (!outcome.unavailable) return null;
+
+  const stripped = stripSessionSetCookies(response);
+  if (!outcome.rotatedToken) {
+    return stripped;
+  }
+
   const secret = resolveAuthSecret();
-  if (!secret) return null;
+  if (!secret) return stripped;
 
   const secure = resolveUseSecureCookies(request);
   const baseName = secure
     ? "__Secure-authjs.session-token"
     : "authjs.session-token";
   const existing = readSessionCookie(request, baseName);
-  if (!existing) return null;
-
-  let token: JWT | null = null;
-  try {
-    token = await decode({
-      token: existing.value,
-      secret,
-      salt: baseName,
-    });
-  } catch {
-    return null;
-  }
-
-  if (!token) return null;
-  const outcome = consumeSessionCheckUnavailable(
-    token.authNeiSessionId,
-    token.accessToken
-  );
-  if (!outcome) return null;
-
-  const stripped = stripSessionSetCookies(response);
-  if (!outcome.rotatedToken) {
-    return stripped;
-  }
 
   const encoded = await encode({
     token: outcome.rotatedToken,
@@ -332,7 +316,7 @@ export async function resolveUnavailableSessionResponse(
     statusText: stripped.statusText,
     headers: stripped.headers,
   });
-  for (const name of existing.names) {
+  for (const name of existing?.names ?? []) {
     if (!nextNames.has(name)) {
       merged.cookies.set(name, "", { ...baseCookieOptions, maxAge: 0 });
     }
@@ -407,10 +391,7 @@ export async function syncSessionCookieInProxy(
 
   if (alreadyInvalid || superseded) {
     rewriteRequestCookieHeader(requestHeaders, baseName, []);
-    if (
-      superseded ||
-      (!alreadyInvalid && isSupersededRefreshToken(token.refreshToken))
-    ) {
+    if (superseded) {
       return null;
     }
     return clearExistingCookies();
@@ -423,7 +404,10 @@ export async function syncSessionCookieInProxy(
 
   if (activeToken.error) {
     rewriteRequestCookieHeader(requestHeaders, baseName, []);
-    if (isSupersededRefreshToken(token.refreshToken)) {
+    if (
+      activeToken.error === "RefreshAccessTokenTransientError" ||
+      hasRotatedRefreshToken(token.refreshToken)
+    ) {
       return null;
     }
     return clearExistingCookies();
@@ -441,13 +425,16 @@ export async function syncSessionCookieInProxy(
     !didRefresh &&
     token.refreshToken &&
     !isRefreshTokenRevoked(token.refreshToken) &&
-    !isSupersededRefreshToken(token.refreshToken)
+    !hasRotatedRefreshToken(token.refreshToken)
   ) {
     didRefresh = true;
     activeToken = await refreshProviderToken(token);
     if (activeToken.error) {
       rewriteRequestCookieHeader(requestHeaders, baseName, []);
-      if (isSupersededRefreshToken(token.refreshToken)) {
+      if (
+        activeToken.error === "RefreshAccessTokenTransientError" ||
+        hasRotatedRefreshToken(token.refreshToken)
+      ) {
         return null;
       }
       return clearExistingCookies();
@@ -460,7 +447,7 @@ export async function syncSessionCookieInProxy(
 
   if (sessionStatus === "ended" || sessionStatus === "unauthorized") {
     rewriteRequestCookieHeader(requestHeaders, baseName, []);
-    if (isSupersededRefreshToken(token.refreshToken)) {
+    if (hasRotatedRefreshToken(token.refreshToken)) {
       return null;
     }
     return clearExistingCookies();

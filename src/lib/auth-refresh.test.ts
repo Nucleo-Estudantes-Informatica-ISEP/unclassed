@@ -415,7 +415,7 @@ describe("refreshProviderToken", () => {
       onError,
     });
 
-    expect(result.error).toBe("RefreshAccessTokenError");
+    expect(result.error).toBe("RefreshAccessTokenTransientError");
     expect(onError).toHaveBeenCalledOnce();
   });
 

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import type { JWT } from "next-auth/jwt";
 
@@ -50,7 +51,7 @@ type RefreshedCredentials = {
 
 type RefreshOutcome =
   | { ok: true; credentials: RefreshedCredentials }
-  | { ok: false; rotatedRefreshToken?: string };
+  | { ok: false; rotatedRefreshToken?: string; transient?: boolean };
 
 type CachedRefresh = {
   credentials: RefreshedCredentials;
@@ -65,8 +66,8 @@ type TrackedRotation = {
   trackedUntil: number;
 };
 
-type UnavailableSessionCheck = {
-  expiresAt: number;
+type SessionUnavailableContext = {
+  unavailable: boolean;
   rotatedToken?: JWT;
 };
 
@@ -78,8 +79,10 @@ type RefreshCoordinatorState = {
   revokedTokens: Map<string, number>;
   sessionChecks: Map<string, Promise<AuthNeiSessionStatus>>;
   verifiedRequestSessions: Map<string, number>;
-  unavailableSessionChecks: Map<string, UnavailableSessionCheck>;
 };
+
+const sessionUnavailableStorage =
+  new AsyncLocalStorage<SessionUnavailableContext>();
 
 export type AuthNeiSessionStatus =
   | "active"
@@ -143,7 +146,6 @@ function getCoordinatorState(): RefreshCoordinatorState {
       revokedTokens: new Map(),
       sessionChecks: new Map(),
       verifiedRequestSessions: new Map(),
-      unavailableSessionChecks: new Map(),
     };
   }
   return globalRefreshState.unclassedAuthRefreshState;
@@ -311,6 +313,22 @@ export function isSupersededRefreshToken(
   );
 }
 
+export function hasRotatedRefreshToken(
+  refreshToken?: string | null,
+  now = Date.now()
+): boolean {
+  if (!refreshToken) return false;
+  const state = getCoordinatorState();
+  pruneRotationTracking(state, now);
+  pruneRecentCache(state, now);
+  const key = hashRefreshToken(refreshToken);
+  return (
+    !isKeyRevoked(state, key, now) &&
+    (state.rotations.get(key)?.succeeded === true ||
+      state.recentSuccess.has(key))
+  );
+}
+
 export function needsProviderTokenRefresh(
   token: JWT,
   now = Date.now()
@@ -461,6 +479,7 @@ async function executeProviderRefresh(
   }
 
   let rotatedRefreshToken: string | undefined;
+  let transientFailure = false;
 
   try {
     const response = await fetch(`${issuer}/oauth/v2/token`, {
@@ -488,6 +507,9 @@ async function executeProviderRefresh(
       !Number.isFinite(refreshed.expires_in) ||
       refreshed.expires_in <= 0
     ) {
+      if (response.status >= 500 || response.status === 429) {
+        transientFailure = true;
+      }
       throw new Error(
         refreshed.error_description ||
           refreshed.error ||
@@ -558,7 +580,17 @@ async function executeProviderRefresh(
     } else if (debug) {
       console.warn("[auth][refresh] Failed to refresh ZITADEL session");
     }
-    return { ok: false, rotatedRefreshToken };
+    const isNetworkOrTimeout =
+      !rotatedRefreshToken &&
+      error instanceof Error &&
+      (error.name === "TimeoutError" ||
+        error.name === "AbortError" ||
+        error instanceof TypeError);
+    return {
+      ok: false,
+      rotatedRefreshToken,
+      transient: transientFailure || isNetworkOrTimeout,
+    };
   }
 }
 
@@ -670,8 +702,16 @@ export async function refreshProviderToken(
 
   const outcome = await pending;
   const settledAt = Date.now();
+  if (!outcome.ok) {
+    if (outcome.transient && !isKeyRevoked(state, tokenKey, settledAt)) {
+      return {
+        ...token,
+        error: "RefreshAccessTokenTransientError",
+      };
+    }
+    return invalidateProviderSession(token);
+  }
   if (
-    !outcome.ok ||
     isKeyRevoked(state, tokenKey, settledAt) ||
     isKeyRevoked(
       state,
@@ -893,44 +933,25 @@ export function consumeRequestSessionVerified(
   return typeof expiresAt === "number" && expiresAt > Date.now();
 }
 
-export function markSessionCheckUnavailable(
-  sessionId: string | undefined,
-  accessToken: string | undefined,
-  rotatedToken?: JWT
-) {
-  if (!sessionId?.trim() || !accessToken?.trim()) return;
-  const state = getCoordinatorState();
-  const now = Date.now();
-  for (const [entryKey, entry] of state.unavailableSessionChecks) {
-    if (entry.expiresAt <= now) {
-      state.unavailableSessionChecks.delete(entryKey);
-    }
-  }
-  while (state.unavailableSessionChecks.size >= MAX_CACHED_REFRESHES) {
-    const oldestKey = state.unavailableSessionChecks.keys().next().value;
-    if (!oldestKey) break;
-    state.unavailableSessionChecks.delete(oldestKey);
-  }
-  const key = `${sessionId.trim()}:${hashRefreshToken(accessToken)}`;
-  state.unavailableSessionChecks.set(key, {
-    expiresAt: now + REQUEST_VERIFIED_TTL_MS,
-    rotatedToken,
-  });
+export async function runWithSessionUnavailableContext<T>(
+  fn: () => Promise<T>
+): Promise<{ result: T; unavailable: boolean; rotatedToken?: JWT }> {
+  const ctx: SessionUnavailableContext = { unavailable: false };
+  const result = await sessionUnavailableStorage.run(ctx, fn);
+  return {
+    result,
+    unavailable: ctx.unavailable,
+    rotatedToken: ctx.rotatedToken,
+  };
 }
 
-export function consumeSessionCheckUnavailable(
-  sessionId: string | undefined,
-  accessToken: string | undefined
-): { unavailable: true; rotatedToken?: JWT } | null {
-  if (!sessionId?.trim() || !accessToken?.trim()) return null;
-  const state = getCoordinatorState();
-  const key = `${sessionId.trim()}:${hashRefreshToken(accessToken)}`;
-  const entry = state.unavailableSessionChecks.get(key);
-  state.unavailableSessionChecks.delete(key);
-  if (!entry || entry.expiresAt <= Date.now()) {
-    return null;
+export function markSessionCheckUnavailable(rotatedToken?: JWT) {
+  const ctx = sessionUnavailableStorage.getStore();
+  if (!ctx) return;
+  ctx.unavailable = true;
+  if (rotatedToken) {
+    ctx.rotatedToken = rotatedToken;
   }
-  return { unavailable: true, rotatedToken: entry.rotatedToken };
 }
 
 export async function checkAuthNeiSession(
@@ -1001,5 +1022,4 @@ export function resetRefreshStateForTests() {
   state.revokedTokens.clear();
   state.sessionChecks.clear();
   state.verifiedRequestSessions.clear();
-  state.unavailableSessionChecks.clear();
 }

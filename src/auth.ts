@@ -228,6 +228,9 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
           },
         });
         if (refreshed.error) {
+          if (refreshed.error === "RefreshAccessTokenTransientError") {
+            markSessionCheckUnavailable();
+          }
           return null;
         }
         activeToken = refreshed;
@@ -278,6 +281,9 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
           },
         });
         if (refreshed.error) {
+          if (refreshed.error === "RefreshAccessTokenTransientError") {
+            markSessionCheckUnavailable();
+          }
           return null;
         }
         activeToken = refreshed;
@@ -289,11 +295,7 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
       }
 
       if (sessionStatus === "unavailable") {
-        markSessionCheckUnavailable(
-          token.authNeiSessionId,
-          token.accessToken,
-          didRefresh ? activeToken : undefined
-        );
+        markSessionCheckUnavailable(didRefresh ? activeToken : undefined);
         return null;
       }
       if (sessionStatus !== "active") {

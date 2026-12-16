@@ -771,4 +771,82 @@ describe("syncSessionCookieInProxy", () => {
     expect(headers.get("cookie")).toContain(`${cookieName}=${mutations![0].value}`);
     expect(fetchMock).toHaveBeenCalledTimes(4);
   });
+
+  test("preserves browser cookie when scheduled token refresh fails with transient 503", async () => {
+    const cookieName = "authjs.session-token";
+    const expiredCookie = await encodeSessionCookie(makeToken(), cookieName);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce(new Response(null, { status: 503 }))
+    );
+
+    const req = new NextRequest("http://localhost:3000/dashboard", {
+      headers: { cookie: `theme=dark; ${cookieName}=${expiredCookie}` },
+    });
+    const headers = new Headers(req.headers);
+    const mutations = await syncSessionCookieInProxy(req, headers);
+
+    expect(headers.get("cookie")).toBe("theme=dark");
+    expect(mutations).toBeNull();
+  });
+
+  test("does not clear newer rotated cookie when a delayed predecessor check receives 401 inside the 15s grace window", async () => {
+    const cookieName = "authjs.session-token";
+    const oldToken = makeToken({
+      accessToken: "at-1",
+      accessTokenExpiresAt: Date.now() + 5 * 60_000,
+      refreshToken: "rt-1",
+    });
+    const oldCookie = await encodeSessionCookie(oldToken, cookieName);
+
+    let resolveDelayedCheck!: (res: Response) => void;
+    const delayedCheck = new Promise<Response>((resolve) => {
+      resolveDelayedCheck = resolve;
+    });
+
+    const fetchMock = vi
+      .fn()
+      // Request A starts checking oldToken's session and stalls.
+      .mockReturnValueOnce(delayedCheck)
+      // Request B rotates oldToken -> rt-2 cleanly inside the grace window.
+      .mockResolvedValueOnce(
+        Response.json({
+          access_token: "at-2",
+          expires_in: 600,
+          refresh_token: "rt-2",
+        })
+      )
+      .mockResolvedValueOnce(
+        Response.json({ sub: "zitadel-sub-1", email_verified: true })
+      )
+      .mockResolvedValueOnce(Response.json({ session: { id: "session-1" } }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const reqA = new NextRequest("http://localhost:3000/dashboard", {
+      headers: { cookie: `theme=dark; ${cookieName}=${oldCookie}` },
+    });
+    const headersA = new Headers(reqA.headers);
+    const promiseA = syncSessionCookieInProxy(reqA, headersA);
+
+    // Meanwhile, Request B triggers rotation on the same refresh token (rt-1 -> rt-2).
+    const expiredOldCookie = await encodeSessionCookie(
+      makeToken({ refreshToken: "rt-1" }),
+      cookieName
+    );
+    const reqB = new NextRequest("http://localhost:3000/dashboard", {
+      headers: { cookie: `${cookieName}=${expiredOldCookie}` },
+    });
+    const mutationsB = await syncSessionCookieInProxy(
+      reqB,
+      new Headers(reqB.headers)
+    );
+    expect(mutationsB).toHaveLength(1);
+
+    // Now Request A's delayed check on at-1 returns 401 while still inside the 15s grace window.
+    resolveDelayedCheck(new Response(null, { status: 401 }));
+    const mutationsA = await promiseA;
+
+    expect(headersA.get("cookie")).toBe("theme=dark");
+    expect(mutationsA).toBeNull();
+  });
 });
