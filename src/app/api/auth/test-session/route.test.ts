@@ -101,11 +101,19 @@ describe("POST /api/auth/test-session", () => {
     const res = await POST(makeRequest("http://localhost/api/auth/test-session?role=USER", VALID_SECRET));
     expect(res.status).toBe(200);
     const body = await res.json();
-    expect(body).toEqual({ userId: "user-123", role: "USER" });
+    expect(body).toEqual({
+      userId: "user-123",
+      role: "USER",
+      authNeiSessionId: "e2e-session-user-123",
+    });
     expect(res.headers.get("set-cookie")).toContain("authjs.session-token=mock-token");
     expect(vi.mocked(encode)).toHaveBeenCalledWith(
       expect.objectContaining({
-        token: expect.objectContaining({ authNeiRoles: [], role: "USER" }),
+        token: expect.objectContaining({
+          authNeiRoles: [],
+          role: "USER",
+          authNeiSessionId: "e2e-session-user-123",
+        }),
       })
     );
   });
@@ -114,11 +122,19 @@ describe("POST /api/auth/test-session", () => {
     const res = await POST(makeRequest("http://localhost/api/auth/test-session?role=ADMIN", VALID_SECRET));
     expect(res.status).toBe(200);
     const body = await res.json();
-    expect(body).toEqual({ userId: "user-123", role: "ADMIN" });
+    expect(body).toEqual({
+      userId: "user-123",
+      role: "ADMIN",
+      authNeiSessionId: "e2e-session-user-123",
+    });
     expect(res.headers.get("set-cookie")).toContain("authjs.session-token=mock-token");
     expect(vi.mocked(encode)).toHaveBeenCalledWith(
       expect.objectContaining({
-        token: expect.objectContaining({ authNeiRoles: ["admin"], role: "ADMIN" }),
+        token: expect.objectContaining({
+          authNeiRoles: ["admin"],
+          role: "ADMIN",
+          authNeiSessionId: "e2e-session-user-123",
+        }),
       })
     );
   });

@@ -5,7 +5,7 @@ import type { AuthNeiRole } from "@/lib/auth-nei-roles";
 
 declare module "next-auth" {
   interface Session {
-    error?: "RefreshAccessTokenError";
+    error?: "RefreshAccessTokenError" | "RefreshAccessTokenTransientError";
     user: {
       id: string;
       role: "USER" | "ADMIN";
@@ -29,7 +29,8 @@ declare module "next-auth/jwt" {
     localUserId?: string;
     role?: "USER" | "ADMIN";
     authNeiRoles?: AuthNeiRole[];
+    authNeiSessionId?: string;
     zitadelSub?: string;
-    error?: "RefreshAccessTokenError";
+    error?: "RefreshAccessTokenError" | "RefreshAccessTokenTransientError";
   }
 }

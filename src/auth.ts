@@ -1,12 +1,20 @@
-import { cookies } from "next/headers";
+import { cookies, headers } from "next/headers";
 import NextAuth, { AuthError } from "next-auth";
 import Zitadel from "next-auth/providers/zitadel";
 
 import { getMissingAuthEnvVars, isAuthConfigured } from "@/lib/auth-config";
 import { getAuthNeiRoles, isAdmin } from "@/lib/auth-nei-roles";
 import {
+  buildAuthScopes,
+  checkAuthNeiSession,
   computeAccessTokenRefreshAt,
+  consumeRequestSessionVerified,
+  extractAuthNeiSessionId,
+  hasRotatedRefreshToken,
   isRefreshTokenRevoked,
+  isSupersededRefreshToken,
+  markSessionCheckEnded,
+  markSessionCheckUnavailable,
   needsProviderTokenRefresh,
   parseEmailVerifiedClaim,
   refreshProviderToken,
@@ -50,7 +58,7 @@ const providers = authConfigured
           issuer: env.AUTH_ISSUER_URL,
           clientId: env.AUTH_CLIENT_ID,
           clientSecret: env.AUTH_CLIENT_SECRET,
-          authorization: { params: { scope: env.AUTH_SCOPES } },
+          authorization: { params: { scope: buildAuthScopes(env.AUTH_SCOPES) } },
         }),
         idToken: false,
       },
@@ -154,6 +162,10 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
             ? computeAccessTokenRefreshAt(issuedAt, accessTokenExpiresAt)
             : undefined;
         token.refreshToken = account.refresh_token;
+        token.authNeiSessionId = extractAuthNeiSessionId(
+          profile as Record<string, unknown> | undefined,
+          account.id_token
+        );
         token.error = undefined;
       }
 
@@ -191,11 +203,17 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
         return token;
       }
 
-      if (token.error || isRefreshTokenRevoked(token.refreshToken)) {
+      if (
+        token.error ||
+        !token.authNeiSessionId?.trim() ||
+        isRefreshTokenRevoked(token.refreshToken)
+      ) {
         return null;
       }
 
-      if (needsProviderTokenRefresh(token)) {
+      let didRefresh = needsProviderTokenRefresh(token);
+      let activeToken = token;
+      if (didRefresh) {
         const refreshed = await refreshProviderToken(token, {
           issuer: env.AUTH_ISSUER_URL,
           clientId: env.AUTH_CLIENT_ID,
@@ -211,10 +229,95 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
             }
           },
         });
-        return refreshed.error ? null : refreshed;
+        if (refreshed.error) {
+          if (refreshed.error === "RefreshAccessTokenTransientError") {
+            markSessionCheckUnavailable(
+              refreshed.refreshToken &&
+                refreshed.refreshToken !== token.refreshToken
+                ? { ...refreshed, error: undefined }
+                : undefined
+            );
+          }
+          return null;
+        }
+        activeToken = refreshed;
       }
 
-      return token;
+      let requestId: string | null = null;
+      try {
+        requestId = (await headers()).get("x-request-id");
+      } catch {
+        // Outside a Next.js request context (e.g. unit tests).
+      }
+      if (
+        consumeRequestSessionVerified(
+          requestId,
+          activeToken.authNeiSessionId,
+          activeToken.accessToken
+        )
+      ) {
+        return activeToken;
+      }
+
+      let sessionStatus = await checkAuthNeiSession(
+        activeToken.authNeiSessionId,
+        activeToken.accessToken,
+        { issuer: env.AUTH_ISSUER_URL }
+      );
+      if (
+        sessionStatus === "unauthorized" &&
+        !didRefresh &&
+        token.refreshToken &&
+        !isRefreshTokenRevoked(token.refreshToken) &&
+        !isSupersededRefreshToken(token.refreshToken)
+      ) {
+        didRefresh = true;
+        const refreshed = await refreshProviderToken(token, {
+          issuer: env.AUTH_ISSUER_URL,
+          clientId: env.AUTH_CLIENT_ID,
+          clientSecret: env.AUTH_CLIENT_SECRET,
+          roleClaim: env.AUTH_ROLE_CLAIM,
+          debug: authDebugEnabled,
+          onError: (error) => {
+            if (authDebugEnabled) {
+              logger.error(
+                safeError(error),
+                "[auth][refresh] Failed to refresh ZITADEL session"
+              );
+            }
+          },
+        });
+        if (refreshed.error) {
+          if (refreshed.error === "RefreshAccessTokenTransientError") {
+            markSessionCheckUnavailable(
+              refreshed.refreshToken &&
+                refreshed.refreshToken !== token.refreshToken
+                ? { ...refreshed, error: undefined }
+                : undefined
+            );
+          }
+          return null;
+        }
+        activeToken = refreshed;
+        sessionStatus = await checkAuthNeiSession(
+          activeToken.authNeiSessionId,
+          activeToken.accessToken,
+          { issuer: env.AUTH_ISSUER_URL }
+        );
+      }
+
+      if (sessionStatus === "unavailable") {
+        markSessionCheckUnavailable(didRefresh ? activeToken : undefined);
+        return null;
+      }
+      if (sessionStatus !== "active") {
+        if (!hasRotatedRefreshToken(activeToken.refreshToken)) {
+          markSessionCheckEnded();
+        }
+        return null;
+      }
+
+      return activeToken;
     },
     async session({ session, token }) {
       if (authDebugEnabled) {

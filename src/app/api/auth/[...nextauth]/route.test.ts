@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { NextRequest, NextResponse } from "next/server";
-import { encode } from "next-auth/jwt";
+import { decode, encode } from "next-auth/jwt";
 import { afterEach, expect, test, vi } from "vitest";
 
 import { authorizeRequest } from "@/lib/apiAccess";
 import {
+  markSessionCheckEnded,
+  markSessionCheckUnavailable,
   REFRESH_GRACE_MS,
   refreshProviderToken,
   resetRefreshStateForTests,
@@ -396,3 +398,224 @@ test("GET and POST /api/auth/session preserve replacement session cookies with o
   await runMixedRenewalCheck("GET");
   await runMixedRenewalCheck("POST");
 });
+
+test.each([
+  ["GET", GET],
+  ["POST", POST],
+] as const)(
+  "%s /api/auth/session preserves existing or rotated session cookies during transient AuthNEI outage",
+  async (method, route) => {
+    const secret = "route-test-auth-secret-at-least-32-chars";
+    const cookieName = "authjs.session-token";
+    vi.stubEnv("AUTH_SECRET", secret);
+    vi.stubEnv("AUTH_URL", "");
+    vi.stubEnv("NEXTAUTH_URL", "");
+
+    const incomingToken = {
+      sub: "user-1",
+      zitadelSub: "zitadel-sub-1",
+      accessToken: "at-1",
+      accessTokenExpiresAt: Date.now() + 60_000,
+      refreshToken: "rt-1",
+      authNeiSessionId: "sess-503",
+    };
+    const incomingCookie = await encode({
+      token: incomingToken,
+      secret,
+      salt: cookieName,
+    });
+
+    // Case 1: transient 503 without refresh -> strips deletion cookie, returns null.
+    vi.mocked(handlers[method]).mockImplementationOnce(async () => {
+      markSessionCheckUnavailable();
+      const res = NextResponse.json(null, { status: 200 });
+      res.cookies.set(cookieName, "", { maxAge: 0, path: "/" });
+      return res;
+    });
+    const noRotateRes = await route(
+      new NextRequest("http://localhost:3000/api/auth/session", {
+        method,
+        headers: { cookie: `${cookieName}=${incomingCookie}` },
+      })
+    );
+    expect(noRotateRes.status).toBe(200);
+    expect(await noRotateRes.json()).toBeNull();
+    expect(noRotateRes.headers.getSetCookie().join("; ")).not.toContain(cookieName);
+
+    // Case 2: refresh succeeded before transient 503 -> persists rotated credentials, returns null.
+    const rotatedToken = {
+      ...incomingToken,
+      accessToken: "at-rotated",
+      refreshToken: "rt-rotated",
+      accessTokenExpiresAt: Date.now() + 600_000,
+    };
+    vi.mocked(handlers[method]).mockImplementationOnce(async () => {
+      markSessionCheckUnavailable(rotatedToken);
+      const res = NextResponse.json(null, { status: 200 });
+      res.cookies.set(cookieName, "", { maxAge: 0, path: "/" });
+      return res;
+    });
+    const rotatedRes = await route(
+      new NextRequest("http://localhost:3000/api/auth/session", {
+        method,
+        headers: { cookie: `${cookieName}=${incomingCookie}` },
+      })
+    );
+    expect(rotatedRes.status).toBe(200);
+    expect(await rotatedRes.json()).toBeNull();
+    const setCookies = rotatedRes.headers.getSetCookie();
+    expect(setCookies.some((c) => c.includes("Max-Age=0"))).toBe(false);
+    const cookieHeader = setCookies.find((c) => c.startsWith(`${cookieName}=`));
+    expect(cookieHeader).toBeDefined();
+    const rawValue = cookieHeader!.slice(`${cookieName}=`.length).split(";")[0];
+    const decoded = await decode({
+      token: rawValue,
+      secret,
+      salt: cookieName,
+    });
+    expect(decoded?.accessToken).toBe("at-rotated");
+    expect(decoded?.refreshToken).toBe("rt-rotated");
+  }
+);
+
+test("concurrent GET and POST /api/auth/session requests during an outage are isolated and neither deletes the cookie", async () => {
+  const secret = "route-test-auth-secret-at-least-32-chars";
+  const cookieName = "authjs.session-token";
+  vi.stubEnv("AUTH_SECRET", secret);
+  vi.stubEnv("AUTH_URL", "");
+  vi.stubEnv("NEXTAUTH_URL", "");
+
+  const incomingCookie = await encode({
+    token: {
+      sub: "user-1",
+      zitadelSub: "zitadel-sub-1",
+      accessToken: "at-1",
+      accessTokenExpiresAt: Date.now() + 60_000,
+      refreshToken: "rt-1",
+      authNeiSessionId: "sess-concurrent",
+    },
+    secret,
+    salt: cookieName,
+  });
+
+  vi.mocked(handlers.GET).mockImplementationOnce(async () => {
+    await Promise.resolve();
+    markSessionCheckUnavailable();
+    const res = NextResponse.json(null, { status: 200 });
+    res.cookies.set(cookieName, "", { maxAge: 0, path: "/" });
+    return res;
+  });
+  vi.mocked(handlers.POST).mockImplementationOnce(async () => {
+    await Promise.resolve();
+    markSessionCheckUnavailable();
+    const res = NextResponse.json(null, { status: 200 });
+    res.cookies.set(cookieName, "", { maxAge: 0, path: "/" });
+    return res;
+  });
+
+  const [getRes, postRes] = await Promise.all([
+    GET(
+      new NextRequest("http://localhost:3000/api/auth/session", {
+        headers: { cookie: `${cookieName}=${incomingCookie}` },
+      })
+    ),
+    POST(
+      new NextRequest("http://localhost:3000/api/auth/session", {
+        method: "POST",
+        headers: { cookie: `${cookieName}=${incomingCookie}` },
+      })
+    ),
+  ]);
+
+  expect(getRes.headers.getSetCookie().join("; ")).not.toContain(cookieName);
+  expect(postRes.headers.getSetCookie().join("; ")).not.toContain(cookieName);
+
+  // A subsequent ended session (without markSessionCheckUnavailable) must still clear the cookie.
+  vi.mocked(handlers.GET).mockImplementationOnce(async () => {
+    const res = NextResponse.json(null, { status: 200 });
+    res.cookies.set(cookieName, "", { maxAge: 0, path: "/" });
+    return res;
+  });
+  const endedRes = await GET(
+    new NextRequest("http://localhost:3000/api/auth/session", {
+      headers: { cookie: `${cookieName}=${incomingCookie}` },
+    })
+  );
+  expect(endedRes.headers.getSetCookie().join("; ")).toContain("Max-Age=0");
+});
+
+test.each([
+  ["GET", GET],
+  ["POST", POST],
+] as const)(
+  "%s /api/auth/session strips cookie deletion for a rotated predecessor inside the 15s grace window",
+  async (method, route) => {
+    const secret = "route-test-auth-secret-at-least-32-chars";
+    const cookieName = "authjs.session-token";
+    vi.stubEnv("AUTH_SECRET", secret);
+    vi.stubEnv("AUTH_URL", "");
+    vi.stubEnv("NEXTAUTH_URL", "");
+
+    const predecessorToken = {
+      sub: "user-1",
+      zitadelSub: "zitadel-sub-1",
+      accessToken: "at-1",
+      accessTokenExpiresAt: Date.now() - 1_000,
+      refreshToken: "rt-1",
+      authNeiSessionId: "sess-1",
+    };
+    const predecessorCookie = await encode({
+      token: predecessorToken,
+      secret,
+      salt: cookieName,
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          Response.json({
+            access_token: "at-2",
+            expires_in: 600,
+            refresh_token: "rt-2",
+          })
+        )
+        .mockResolvedValueOnce(
+          Response.json({ sub: "zitadel-sub-1", email_verified: true })
+        )
+    );
+    await refreshProviderToken(predecessorToken, {
+      issuer: "https://auth.example.test",
+      clientId: "client-id",
+      clientSecret: "client-secret",
+    });
+
+    // Inside the 15s grace window, a delayed deletion response for predecessorCookie must not wipe the newer cookie.
+    vi.mocked(handlers[method]).mockImplementationOnce(async () => {
+      const res = NextResponse.json(null, { status: 200 });
+      res.cookies.set(cookieName, "", { maxAge: 0, path: "/" });
+      return res;
+    });
+    const res = await route(
+      new NextRequest("http://localhost:3000/api/auth/session", {
+        method,
+        headers: { cookie: `${cookieName}=${predecessorCookie}` },
+      })
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.getSetCookie().join("; ")).not.toContain(cookieName);
+
+    vi.mocked(handlers[method]).mockImplementationOnce(async () => {
+      markSessionCheckEnded();
+      const ended = NextResponse.json(null);
+      ended.cookies.set(cookieName, "", { maxAge: 0, path: "/" });
+      return ended;
+    });
+    const ended = await route(new NextRequest("http://localhost:3000/api/auth/session", {
+      method,
+      headers: { cookie: `${cookieName}=${predecessorCookie}` },
+    }));
+    expect(ended.headers.getSetCookie().join("; ")).toContain("Max-Age=0");
+  }
+);

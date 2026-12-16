@@ -415,7 +415,7 @@ describe("refreshProviderToken", () => {
       onError,
     });
 
-    expect(result.error).toBe("RefreshAccessTokenError");
+    expect(result.error).toBe("RefreshAccessTokenTransientError");
     expect(onError).toHaveBeenCalledOnce();
   });
 
@@ -651,7 +651,7 @@ describe("revokeProviderRefreshToken", () => {
       makeToken({ refreshToken: "rt-3" }),
       BASE_CONFIG
     );
-    expect(failed.error).toBe("RefreshAccessTokenError");
+    expect(failed.error).toBe("RefreshAccessTokenTransientError");
 
     await revokeProviderRefreshToken("rt-3", BASE_CONFIG);
     expect(isRefreshTokenRevoked("rt-3")).toBe(true);
